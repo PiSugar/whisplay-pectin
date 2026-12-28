@@ -11859,9 +11859,9 @@ static PectinV3DTexture *pectin_scanout_texture(PectinV3DDevice *dev, int idx,
     }
     tex->_device = dev;
     tex->_conn = gDev.conn;
-    tex->_width = gDisplay.mode.width;
-    tex->_height = gDisplay.mode.height;
-    tex->_pitch = gDisplay.mode.pitch;
+    tex->_width = gDisplay.mode.rotation ? gDisplay.mode.height : gDisplay.mode.width;
+    tex->_height = gDisplay.mode.rotation ? gDisplay.mode.width : gDisplay.mode.height;
+    tex->_pitch = gDisplay.mode.rotation ? 4u * tex->_width : gDisplay.mode.pitch;
     tex->_pixelFormat = 80u;
     tex->_bytesLen = bytes;
     tex->_boHandle = handle;
@@ -12061,7 +12061,8 @@ static int pectin_present_timing_fd(void) {
         BOOL sameSize = (_presentTex->_width == gDisplay.mode.width && _presentTex->_height == gDisplay.mode.height);
         BOOL canGpuSrc = (ppf == 80u || ppf == 81u || ppf == 115u || ppf == 70u || ppf == 71u ||
                           ppf == 554u || ppf == 555u || ppf == 550u || ppf == 551u);
-        if (canGpuSrc && (!sameSize || (ppf != 80u && ppf != 81u))) {
+        const bool rotate = gDisplay.mode.rotation == 90;
+        if (canGpuSrc && (rotate || !sameSize || (ppf != 80u && ppf != 81u))) {
             if (_cpuWrotePresent) {
                 mfws_flush();
                 (void)pectin_tex_ensure_gpu_va(_presentTex);
@@ -12073,7 +12074,7 @@ static int pectin_present_timing_fd(void) {
             PectinV3DTexture *directTex = (scanIdx >= 0 && !rv_off("directscanout"))
                 ? pectin_scanout_texture(_device, scanIdx, scanVa, scanHandle, scanCpu)
                 : nil;
-            PectinV3DTexture *dst = directTex ? directTex : pectin_present_stage_bo(_device, gDisplay.mode.width, gDisplay.mode.height);
+            PectinV3DTexture *dst = directTex ? directTex : rotate ? nil : pectin_present_stage_bo(_device, gDisplay.mode.width, gDisplay.mode.height);
             if (dst) {
                 /* Unconditional free V3D TLB hardware clear (MF_LOAD_CLEAR): avoids loading 8.3 MB of
                  * stale backbuffer pixels from DRAM and clears letterbox/pillarbox bars in the same pass. */
@@ -12092,9 +12093,9 @@ static int pectin_present_timing_fd(void) {
                     rc[3] = (float)_presentTex->_height - 0.5f;
                     copyEdge = 4;
                 }
-                if (rv_gpu_copy_quad(_presentTex, dst, (int)fitX, (int)fitY, (int)fitW, (int)fitH,
+                if (rv_gpu_copy_quad_ex(_presentTex, dst, (int)fitX, (int)fitY, (int)fitW, (int)fitH,
                                      0.0f, 0.0f, (float)_presentTex->_width, (float)_presentTex->_height,
-                                     rc, copyEdge)) {
+                                     rc, copyEdge, MFWS_BLEND_NONE, rotate)) {
                     if (dst == directTex) directPresented = 1;
                     else gpuStage = dst;
                 }
@@ -12147,7 +12148,7 @@ static int pectin_present_timing_fd(void) {
         uint32_t tfuOutputCount = 1;
         PectinV3DTexture *tfuSrc = NULL;
         const double timingCopyStart = timingFd >= 0 ? rv_host_seconds() : 0.0;
-        if (!directPresented) {
+        if (!directPresented && !gDisplay.mode.rotation) {
             if (gpuStage) tfuSrc = gpuStage;
             if (!tfuSrc && (_presentTex->_pixelFormat == 80u || _presentTex->_pixelFormat == 81u))
                 tfuSrc = _presentTex;
@@ -12179,7 +12180,7 @@ static int pectin_present_timing_fd(void) {
             }
         }
         int cpuPresented = 0;
-        if (!directPresented && !tfuPresented && scanCpu) {
+        if (!directPresented && !tfuPresented && scanCpu && !gDisplay.mode.rotation) {
             /* letterbox bars are cleared once per buffer and fit rectangle */
             static uint32_t gCpuFit[2][4];
             uint32_t *cf = gCpuFit[scanIdx > 0 ? 1 : 0];

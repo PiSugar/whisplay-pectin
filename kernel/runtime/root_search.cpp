@@ -9,6 +9,7 @@
 #include "eth_rp1_macb.hpp"
 #include "fan_rp1.hpp"
 #include "header.hpp"
+#include "header_config.hpp"
 #include "rp1.hpp"
 #include "nvram_controller.hpp"
 #include "hdmi_audio_bcm2712.hpp"
@@ -112,8 +113,10 @@ void discover_board() {
 void connect_peripherals() {
     klog("[pectin:platform] attaching display and peripherals\n");
     if (v3d::init()) v3d_svc::register_service();
+    const bool panel=bootdev::ports().panelReady;
+    if (panel) header::start();
     display::register_display();
-    header::start();
+    if (!panel) header::start();
     eth::register_ethernet();
     fan::init();
     // Complete the WLAN probe before Bluetooth takes over the shared GPIO words.

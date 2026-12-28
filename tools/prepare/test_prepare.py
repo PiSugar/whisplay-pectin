@@ -25,6 +25,23 @@ ROSETTA = prepare.ROOT / "inputs/apple" / adapt.PACKAGE
 
 
 class Tests(unittest.TestCase):
+    def test_whisplay_plus(self):
+        config = (prepare.ROOT / "config/config.txt").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            boot = Path(tmp)
+            (boot / "overlays").mkdir()
+            dts = b"""/dts-v1/;
+            / { dsi0: dsi {}; gpio: gpio {}; i2c_csi_dsi0: i2c6 {};
+                i2s: i2s {}; i2c1: i2c1 {}; };"""
+            for board in ("bcm2712", "bcm2712d0"):
+                subprocess.run(["dtc", "-@", "-o", boot / f"{board}-rpi-5-b.dtb"], input=dts, check=True)
+            updated = layout.whisplay_config(boot, config)
+            self.assertEqual(updated.replace("dtoverlay=whisplay-plus\n", ""), config)
+            self.assertIn("[board-type=0x17]\ndtoverlay=whisplay-plus\n", updated)
+            self.assertTrue((boot / "overlays/whisplay-plus.dtbo").stat().st_size)
+            with self.assertRaises(ValueError):
+                layout.whisplay_config(boot, updated)
+
     def universal_boot(self, root):
         boot = root / "BOOT"
         (boot / "overlays").mkdir(parents=True)

@@ -22,6 +22,7 @@ Usage: ./pectin-prepare [options]
   --fan-curve MODE              Fan curve: default (firmware) or quiet (55/65/72/78 °C)
   --intel-apps                  Run Intel apps with Apple's Rosetta 2 (about 6 GB, drives of at least 64 GB)
                                 License: \(rosettaLicense)
+  --whisplay-plus               Pi 5 Whisplay Plus (CAM/DISP0, experimental device support)
   --disk diskN                  Select a whole drive or SD card
   --skip-verify                 Skip drive read-back after writing and syncing
   --help                        Show this message
@@ -118,6 +119,7 @@ func run(_ args: [String]) throws {
     var verify = true
     var autoLogin = false
     var ssh = false
+    var whisplayPlus = false
     var intelApps = false
     while let key = rest.popFirst() {
         if action == "prepare", key == "--skip-verify", verify {
@@ -126,6 +128,10 @@ func run(_ args: [String]) throws {
         }
         if action == "prepare", key == "--auto-login", !autoLogin {
             autoLogin = true
+            continue
+        }
+        if action == "prepare", key == "--whisplay-plus", !whisplayPlus {
+            whisplayPlus = true
             continue
         }
         if action == "prepare", key == "--ssh", !ssh {
@@ -336,11 +342,12 @@ func run(_ args: [String]) throws {
     else if uartLog == "off" { print("UART logging: off.") }
     if uartConsole == "header" { print("UART connector: 40-pin GPIO header (GPIO14/15; UART0 disabled for apps).") }
     if fanCurve == "quiet" { print("Fan curve: quieter curve (55/65/72/78 °C).") }
+    if whisplayPlus { print("Whisplay Plus on CAM/DISP0. Use HDMI for setup. DSI and I2S are not yet available.") }
     if intelApps { print("Intel apps: included, with Rosetta 2.") }
     print("Preparing \(release.label) for Raspberry Pi. The drive hasn't been changed.")
     try request.assemble(for: drive, account: account, autoLogin: autoLogin, ssh: ssh, sshKey: sshKey,
                          hdmiBoot: hdmiBoot, uartLog: uartLog, uartConsole: uartConsole, fanCurve: fanCurve,
-                         intelApps: intelApps) { plan in
+                         intelApps: intelApps, whisplayPlus: whisplayPlus) { plan in
         guard try Drive.list(protecting: sources + [file(".")]).contains(drive) else {
             throw SetupError("The destination changed. Start over.")
         }

@@ -84,6 +84,11 @@ extern "C" __attribute__((used)) void addon_entry(const addon_host *host) {
 
 namespace pectin {
 void bootdev::init() noexcept { record("tree"); }
+const header::Config &bootdev::ports() noexcept {
+    static header::Config config{};
+    config.panelReady = scenario == "panel";
+    return config;
+}
 void header::prepare() noexcept { record("console"); }
 void header::start() noexcept { record("pins"); }
 void eth::prepare_boot_mac() noexcept { record("mac"); }
@@ -150,15 +155,17 @@ int main(int argc, char **argv) {
     scenario = argv[1];
     result = 17;
     assert(pectin::pectin_find_bsd_root(name, sizeof(name), &dev, &flags) == result);
-    if (scenario == "normal" || scenario == "unavailable") {
+    if (scenario == "normal" || scenario == "panel" || scenario == "unavailable") {
         vector<string_view> once{"check", "host", "tree", "console", "rp1", "mac", "sync", "keystore", "aes", "mailbox",
                                  "board", "store", "led", "rtc", "nvram", "sd", "nvme"};
 #ifdef FILLED_SLOT
         once.push_back("add-on");
 #endif
         once.push_back("gpu");
-        if (scenario == "normal") once.push_back("accelerator");
-        once.insert(once.end(), {"display", "pins", "ethernet", "fan", "wifi", "bt"});
+        if (scenario != "unavailable") once.push_back("accelerator");
+        if (scenario == "panel") once.insert(once.end(), {"pins", "display"});
+        else once.insert(once.end(), {"display", "pins"});
+        once.insert(once.end(), {"ethernet", "fan", "wifi", "bt"});
         assert(events.size() >= once.size() && equal(once.begin(), once.end(), events.begin()));
         events.erase(events.begin(), events.begin() + once.size());
         assert(pectin_kept_sites && count(pectin_kept_sites, pectin_kept_sites + KEPT_SITES, 0u) == KEPT_SITES);

@@ -20,6 +20,7 @@ struct FramebufferDesc {
     uint32_t stride;
     uint32_t size;
     uint32_t hdr_white = 0u;   /* scanned out as HDR10 with this many nits for the desktop's white, 0 for SDR */
+    uint32_t rotation = 0u; // counterclockwise panel mount in degrees
 };
 
 struct BootHdmiScanout {

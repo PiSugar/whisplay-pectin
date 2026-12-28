@@ -13,6 +13,8 @@
 #include "cam_rp1_csi.hpp"
 #include "cam_uvc_bridge.hpp"
 #include "rp1_msi.hpp"
+#include "header_config.hpp"
+#include "boot_device.hpp"
 
 #include "rp1.hpp"
 #include "platform.hpp"
@@ -605,6 +607,8 @@ void camera_probe_thread(void *arg) noexcept {
         platform::ScopedIoLock guard(s->lock);
         if (!map_shared_rp1(*s)) return;
         for (uint32_t p = 0; p < kNumCamPorts; ++p) {
+            // CAM/DISP0 shares its D-PHY and I2C6 with the display.
+            if (p == 0 && bootdev::ports().display0) continue;
             probe_single_port_locked(*s, p);
             if (s->ports[p].probe.id != SensorId::None) setup_port_irq_locked(*s, p);
         }

@@ -261,9 +261,22 @@ def rosetta(work, release, usr):
         adapt.translate(intel / "System/Library/dyld", system, usr, work / "translations")
 
 
+def whisplay_config(boot, config):
+    """Compile the Pi 5 overlay into the per-drive staging area only."""
+    source = Path(__file__).resolve().parents[2] / "platform/bcm2712/overlays/whisplay-plus.dts"
+    overlay = boot / "overlays/whisplay-plus.dtbo"
+    marker = "[board-type=0x17]\n"
+    if config.count(marker) != 1 or "dtoverlay=whisplay-plus" in config:
+        raise ValueError("Expected a single unconfigured Pi 5 section")
+    subprocess.run(["dtc", "-@", "-I", "dts", "-O", "dtb", "-o", overlay, source], check=True)
+    for dtb in ("bcm2712-rpi-5-b.dtb", "bcm2712d0-rpi-5-b.dtb"):
+        subprocess.run(["fdtoverlay", "-i", boot / dtb, "-o", os.devnull, overlay], check=True)
+    return config.replace(marker, marker + "dtoverlay=whisplay-plus\n")
+
+
 def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False,
              ssh_key=None, hdmi_boot="logo", uart_log="brief", uart_console="debug",
-             fan_curve="default", intel=False):
+             fan_curve="default", intel=False, whisplay_plus=False):
     if ssh_key and (not user or not ssh):
         raise ValueError("--ssh-key requires --account and --ssh")
     root = uuid4()
@@ -274,8 +287,9 @@ def assemble(work, release, runtime, size, user, *, auto_login=False, ssh=False,
     (boot / "cmdline.txt").write_text(boot_command(template.read_text(), root,
                                                    hdmi_boot=hdmi_boot, uart_log=uart_log))
     config_path = boot / "config.txt"
-    config_path.write_text(boot_config(config_path.read_text(), uart_log=uart_log,
-                                       uart_console=uart_console, fan_curve=fan_curve))
+    config = boot_config(config_path.read_text(), uart_log=uart_log,
+                         uart_console=uart_console, fan_curve=fan_curve)
+    config_path.write_text(whisplay_config(boot, config) if whisplay_plus else config)
     (boot / ".metadata_never_index").touch()
     fat = work / "boot.cdr"
     volume(boot, fat, "BOOT", "MS-DOS FAT32", BOOT)

@@ -20,6 +20,8 @@ On an Apple silicon Mac, install Xcode and [Homebrew](https://brew.sh/). Use a c
 
 Use an APFS checkout for sparse disk images and copy-on-write cloning. Allow roughly 100 GB of free space on the Mac for a new download, extraction and build. Internet access is needed for dependencies and Apple image keys even with a local IPSW. If preparation is interrupted, run the same command again. It checks cached downloads and runtime files and starts drive preparation from scratch.
 
+For [Whisplay Plus on Pi 5](../../docs/whisplay-plus.md), use `--whisplay-plus` with CAM/DISP0. Leave HDMI disconnected for experimental 640×480 landscape output. Have a USB keyboard and mouse available for login. Audio streams are still under development.
+
 ## First startup
 
 Leave the Pi powered on while macOS prepares the account. The progress bar can pause for several minutes at both 50% and 100%. Even with a pre-created account and automatic login, macOS may show Setup Assistant and then ask you to sign in manually. Use the short account name and password you chose for the Pi.

@@ -4,7 +4,7 @@
 #include <string.h>
 #include "../../drivers/gpu/jobs.h"
 
-static uint64_t info[] = {0, 100, 8, 448, 3584, 0};
+static uint64_t info[] = {0, 100, 8, 448, 3584, 0, 0};
 static uint64_t gpu[] = {42, 0x10000, 4096};
 static unsigned reads, calls, change_at, words = 6;
 static int map_status, gpu_status;
@@ -18,7 +18,7 @@ static unsigned current[2] = {front, back};   // the buffer behind each memory t
 
 static int query(unsigned method, uint64_t *output, unsigned *count) {
     if (method == PECTIN_FRAMEBUFFER_INFO) {
-        assert(*count == 6);
+        assert(*count == 7);
         if (++reads == change_at) ++info[0];
         *count = words;
         memcpy(output, info, words * sizeof(uint64_t));
@@ -156,5 +156,13 @@ int main(void) {
     for (unsigned i = 0; i < 3; ++i) change_mode(&second);
     assert(screen.cpu[0] == buffers[front] && screen.cpu[1] == buffers[back]);
     check_mapped(&screen);
+    PectinDisplayMode panel;
+    words = 7;
+    info[1]=640; info[2]=480; info[3]=2560; info[4]=1228800; info[5]=0; info[6]=90;
+    assert(pectin_display_mode(72,expected,&panel) && panel.rotation==90);
+    info[6]=180;
+    assert(!pectin_display_mode(72,expected,&panel));
+    info[6]=90; info[3]=2564; info[4]+=4096;
+    assert(!pectin_display_mode(72,expected,&panel));
     puts("PASS display geometry, mode changes, partial mappings and mappings that stay in use");
 }

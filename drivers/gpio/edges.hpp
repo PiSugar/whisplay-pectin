@@ -1,5 +1,6 @@
 #pragma once
 #include "controller.hpp"
+#include "gt911_service.hpp"
 
 namespace pectin::header {
 // The interrupt handler cannot take an IOLock. Hold this lock only for
@@ -15,6 +16,7 @@ struct EdgeGuard {
 inline void gpioInterrupt(OSObject *,void *,IOService *,int) {
     auto &b=*board;
     kpi_IOSimpleLockLock(b.edgeLock);
+    bool touchReady=false;
     auto pending=b.bank.control.rd32(0x124)&b.watched;
     while (pending) {
         const unsigned n=__builtin_ctz(pending);
@@ -22,12 +24,17 @@ inline void gpioInterrupt(OSObject *,void *,IOService *,int) {
         auto &record=b.events[n];
         auto edges=b.bank.edges(n);
         b.bank.clear(n);
+        if (b.config.touchHz && n==whisplay::interrupt && (edges&RP1Falling)) {
+            touchReady=true;
+            continue;
+        }
         if ((edges&RP1Rising) && record.rising!=UINT32_MAX) ++record.rising;
         if ((edges&RP1Falling) && record.falling!=UINT32_MAX) ++record.falling;
         if (edges) kpi_thread_wakeup_prim(&record,false,kThreadAwakened);
     }
     b.irq.acknowledge(0);
     kpi_IOSimpleLockUnlock(b.edgeLock);
+    if (touchReady) gt911::notify();
 }
 inline void watch(unsigned n, bool enable) {
     auto &b=*board;

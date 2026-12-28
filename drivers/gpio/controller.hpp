@@ -27,8 +27,10 @@ struct Controller {
     Config config;
     IOLock *lock;
     Claims claims;
-    MmioRegion wire, ssi, clocks;
-    bool i2cIrq, spiIrq;
+    MmioRegion wire, ssi, clocks, touchWire;
+    bool i2cIrq, spiIrq, touchIrq;
+    bool whisplayDiagnostics, codecIdValid;
+    uint16_t codecId;
     Service gpio, i2c, spi;
     CustomMetaClass clientClass, serialClass, peripheralClass;
     uint64_t *clientMethods, *serialMethods;

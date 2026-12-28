@@ -8,6 +8,7 @@
  */
 
 #include "display_bcm2712.hpp"
+#include "rp1_dsi.hpp"
 #include "addon_slot.h"
 #include "software_frame.hpp"
 #include "swap.hpp"
@@ -71,6 +72,7 @@ struct DisplayState {
     IOMemoryMap *fb_map = nullptr;
     uint8_t *fb_pixels = nullptr;
     IOLock *fb_lock = nullptr;
+    bool panel = false;
     bool fb_double_buffered = false;
     uint32_t fb_back_idx = 0u;
     uint32_t fb_frame_bytes = 0u;
@@ -277,6 +279,16 @@ bool register_l2_intc(const char *dt_path, uint64_t phys, unsigned intid,
         return false;
     }
     return true;
+}
+
+void panel_frame_start() {
+    uint64_t ticks;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+    __atomic_store_n(&g_primary.vbl_ts_ticks,ticks,__ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_primary.vbl_seq,1ULL,__ATOMIC_ACQ_REL);
+    kpi_thread_wakeup_prim(&g_primary.scan_pending,false,kThreadAwakened);
+    if (__atomic_load_n(&g_vsync_eof_mask,__ATOMIC_ACQUIRE))
+        kpi_thread_wakeup_prim(&g_vsync_wake,false,kThreadAwakened);
 }
 
 void hvs_eof_irq_handler(OSObject *, void *, IOService *, int) noexcept {
@@ -609,7 +621,7 @@ void send_vsync(DisplayState &d, uint64_t ts_ticks, uint64_t vbl_seq) noexcept {
     uint64_t freq = 0ULL;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
     if (!freq) freq = 54000000ULL;
-    const uint64_t delta_ticks = hotplug::frame_ticks(freq, d.kms_active ? d.active_refresh_mhz : 0u,
+    const uint64_t delta_ticks = hotplug::frame_ticks(freq, (d.panel || d.kms_active) ? d.active_refresh_mhz : 0u,
                                                       d.has_edid ? d.edid_mode.refresh_mhz : 0u);
     uint64_t a[6] = {
         ts_ticks & 0xffffffffULL, ts_ticks >> 32,
@@ -662,7 +674,7 @@ void sync_vsync_irq_mask_locked() noexcept {
         }
     });
     const uint32_t prev = __atomic_exchange_n(&g_vsync_eof_mask, mask, __ATOMIC_ACQ_REL);
-    if (g_hvs_irq_enabled && prev != mask) {
+    if (!g_primary.panel && g_hvs_irq_enabled && prev != mask) {
         const uint32_t added = mask & ~prev;
         const uint32_t removed = prev & ~mask;
         if (removed) g_hvs_intc.wr32(kL2CpuMaskSet, removed);
@@ -796,6 +808,7 @@ void mfb_get_display_size(const void *self, uint32_t *w, uint32_t *h) noexcept {
 
 uint32_t compute_dpi_u32(DisplayState &d) noexcept {
     const uint32_t w = d.logical_w ? d.logical_w : d.fb.width;
+    if (d.panel) return (d.fb.width*254u+285u)/570u; // 57 mm wide in landscape
     if (d.has_edid && d.edid_mode.width_cm > 0u) {
         const uint32_t dpi = (w * 254u) / (d.edid_mode.width_cm * 100u);
         if (dpi >= 48u && dpi <= 320u) return dpi;
@@ -893,7 +906,7 @@ void add_display_mode(DisplayState &d, uint32_t w, uint32_t h, uint32_t refresh_
 [[gnu::cold, clang::minsize]] void build_display_mode_table(DisplayState &d) noexcept {
     d.mode_count = 0u;
     const mbox::EdidTiming *pref_dtd = nullptr;
-    uint32_t pref_hz = 60000u;
+    uint32_t pref_hz = d.panel ? d.active_refresh_mhz : 60000u;
     if (d.kms_active && d.active_kms_timing.width == d.fb.width &&
         d.active_kms_timing.height == d.fb.height && d.active_kms_timing.pclk_hz) {
         pref_dtd = &d.active_kms_timing;
@@ -913,6 +926,15 @@ void add_display_mode(DisplayState &d, uint32_t w, uint32_t h, uint32_t refresh_
                 break;
             }
         }
+    }
+    if (d.panel) {
+        for (const auto &mode : dsi::desktopModes)
+            add_display_mode(d, mode.w, mode.h, d.active_refresh_mhz, !d.mode_count);
+        d.active_timing_id = d.timing_id_base;
+        d.active_color_id = kColorIdBase;
+        d.logical_w = d.canvas_w = d.modes[0].width;
+        d.logical_h = d.canvas_h = d.modes[0].height;
+        return;
     }
     /* Index 0 (ID timing_id_base) is always the active native/boot resolution. */
     add_display_mode(d, d.fb.width, d.fb.height, pref_hz, true, pref_dtd);
@@ -1366,7 +1388,8 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
         return kIOReturnBadArgument;
     }
 
-    if (d.fixed_timing && (chosen->width != d.fb.width || chosen->height != d.fb.height)) {
+    if (d.fixed_timing && (chosen->width != d.fb.width || chosen->height != d.fb.height) &&
+        !(d.panel && dsi::supportsDesktop(chosen->width, chosen->height))) {
         return kIOReturnUnsupported;
     }
 
@@ -1449,28 +1472,32 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
     const bool panel = d.has_edid && d.edid_mode.native_w >= 640u && d.edid_mode.native_h >= 480u;
     const uint32_t nat_w = panel ? d.edid_mode.native_w : (d.has_edid && d.edid_mode.width >= 640u) ? d.edid_mode.width : d.fb.width;
     const uint32_t nat_h = panel ? d.edid_mode.native_h : (d.has_edid && d.edid_mode.height >= 480u) ? d.edid_mode.height : d.fb.height;
-    const uint32_t w_cm  = (d.has_edid && d.edid_mode.width_cm > 0u) ? d.edid_mode.width_cm : 53u;
-    const uint32_t h_cm  = (d.has_edid && d.edid_mode.height_cm > 0u) ? d.edid_mode.height_cm : 30u;
+    const uint32_t w_cm  = d.panel ? 6u : (d.has_edid && d.edid_mode.width_cm > 0u) ? d.edid_mode.width_cm : 53u;
+    const uint32_t h_cm  = d.panel ? 4u : (d.has_edid && d.edid_mode.height_cm > 0u) ? d.edid_mode.height_cm : 30u;
 
     /* 1. DisplayAttributes dictionary (matching AppleParavirtDisplay::createDisplayAttributes) */
     if (OSDictionary *disp_attr = kpi_OSDictionary_withCapacity(12u)) {
         if (OSDictionary *prod = kpi_OSDictionary_withCapacity(6u)) {
-            dict_set_str(prod, "ManufacturerID",
-                         (d.has_edid && d.edid_mode.manufacturer[0]) ? d.edid_mode.manufacturer : "RPI");
-            /* The only one that QuartzCore reads, for CGDisplayVendorNumber and the override files. */
-            if (d.has_edid) dict_set_u32(prod, "LegacyManufacturerID", (uint32_t{d.edid_raw[8]} << 8) | d.edid_raw[9]);
-            if (d.has_edid && d.edid_mode.serial_text[0]) dict_set_str(prod, "AlphanumericSerialNumber", d.edid_mode.serial_text);
-            dict_set_u32(prod, "ProductID",
-                         (d.has_edid && d.edid_mode.product_id) ? d.edid_mode.product_id : 0x2712u);
-            dict_set_u32(prod, "SerialNumber",
-                         (d.has_edid && d.edid_mode.serial_number) ? d.edid_mode.serial_number : 1u);
-            dict_set_str(prod, "ProductName",
-                         (d.has_edid && d.edid_mode.monitor_name[0]) ? d.edid_mode.monitor_name : "HDMI Display");
-            dict_set_u32(prod, "WeekOfManufacture",
-                         d.has_edid ? d.edid_mode.week_of_manufacture : 1u);
-            dict_set_u32(prod, "YearOfManufacture",
-                         (d.has_edid && d.edid_mode.year_of_manufacture >= 1990u)
-                             ? d.edid_mode.year_of_manufacture : 2025u);
+            if (d.panel) {
+                dict_set_str(prod, "ProductName", "Whisplay Plus");
+            } else {
+                dict_set_str(prod, "ManufacturerID",
+                             (d.has_edid && d.edid_mode.manufacturer[0]) ? d.edid_mode.manufacturer : "RPI");
+                /* The only one that QuartzCore reads, for CGDisplayVendorNumber and the override files. */
+                if (d.has_edid) dict_set_u32(prod, "LegacyManufacturerID", (uint32_t{d.edid_raw[8]} << 8) | d.edid_raw[9]);
+                if (d.has_edid && d.edid_mode.serial_text[0]) dict_set_str(prod, "AlphanumericSerialNumber", d.edid_mode.serial_text);
+                dict_set_u32(prod, "ProductID",
+                             (d.has_edid && d.edid_mode.product_id) ? d.edid_mode.product_id : 0x2712u);
+                dict_set_u32(prod, "SerialNumber",
+                             (d.has_edid && d.edid_mode.serial_number) ? d.edid_mode.serial_number : 1u);
+                dict_set_str(prod, "ProductName",
+                             (d.has_edid && d.edid_mode.monitor_name[0]) ? d.edid_mode.monitor_name : "HDMI Display");
+                dict_set_u32(prod, "WeekOfManufacture",
+                             d.has_edid ? d.edid_mode.week_of_manufacture : 1u);
+                dict_set_u32(prod, "YearOfManufacture",
+                             (d.has_edid && d.edid_mode.year_of_manufacture >= 1990u)
+                                 ? d.edid_mode.year_of_manufacture : 2025u);
+            }
             dict_set_subdict(disp_attr, "ProductAttributes", prod);
         }
 
@@ -1516,8 +1543,8 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
 
     /* 2. Transport dictionary */
     if (OSDictionary *transport = kpi_OSDictionary_withCapacity(2u)) {
-        dict_set_str(transport, "Upstream", "HDMI");
-        dict_set_str(transport, "Downstream", "HDMI");
+        dict_set_str(transport, "Upstream", d.panel ? "DSI" : "HDMI");
+        dict_set_str(transport, "Downstream", d.panel ? "DSI" : "HDMI");
         kpi_IORegistryEntry_setPropObj(mfb, "Transport", reinterpret_cast<OSObject *>(transport));
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(transport));
     }
@@ -1715,6 +1742,10 @@ bool set_display_blank(DisplayState &d, bool blank) noexcept {
         kpi_IOLockLock(g_swaps_lock);
         tints_changed_locked();
         kpi_IOLockUnlock(g_swaps_lock);
+    }
+    if (d.panel) {
+        dsi::blank(blank || !d.scan_stats.armed);
+        return true;
     }
     const bool mbox_ok = dual_displays_published()
         ? mbox::blank_screen_on_display(d.firmware_index, blank)
@@ -2420,9 +2451,9 @@ IOReturn mfb_newUserClient4(void *self, task_t owning_task, void *security_id, u
     kpi_IORegistryEntry_setPropBool(mfb, "NormalModeActive", true);
     // QuartzCore composites into a single BGRA8 scanout surface.
     kpi_IORegistryEntry_setPropBool(mfb, "IOMFBRGBMultiPlaneSupportKey", false);
-    // The HVS cursor plane is separate from the composited layers. With one
-    // composited layer 26B131 QuartzCore never moves desktop content to a plane.
-    kpi_IORegistryEntry_setPropBool(mfb, "IOMFBSupportsGPLite", true);
+    // Only HVS can display the independent cursor surface. On RP1 the
+    // compositor must include the pointer in its single desktop layer.
+    kpi_IORegistryEntry_setPropBool(mfb, "IOMFBSupportsGPLite", !d.panel);
     // The HVS path applies no ICC profiles. If this is absent, 26B131 QuartzCore
     // assumes support and composites in 64-bit w40a, which the scanout rejects.
     kpi_IORegistryEntry_setPropBool(mfb, "IOMFBSupportsICC", false);
@@ -2764,7 +2795,24 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
                          g_display_count >= 2u || hdmi_kms::is_supported());
 
     mbox::FramebufferInfo fbi{};
-    if (stage1_matches) {
+    dsi::Front front{};
+    if (!g_primary.has_edid && dsi::desktop(front,panel_frame_start)) {
+        // IOMFB reports landscape. The compositor writes the same byte count
+        // in panel order, using the mount rotation returned with the mode.
+        g_primary.panel=true;
+        g_primary.fixed_timing=true;
+        g_primary.fb_dram=true;
+        g_primary.active_refresh_mhz=dsi::refreshMilliHz;
+        vid.v_baseAddr=front.address;
+        vid.v_width=dsi::height;
+        vid.v_height=dsi::width;
+        vid.v_rowBytes=4*vid.v_width;
+        vid.v_length=vid.v_rowBytes*vid.v_height;
+        vid.v_depth=32;
+        g_primary.fb_frame_bytes=vid.v_length;
+        g_primary.fb.rotation=90;
+        if (!g_primary.scan1.alloc(vid.v_length,65536u)) return false;
+    } else if (stage1_matches) {
         g_primary.fb_frame_bytes = static_cast<uint32_t>(vid.v_rowBytes * vid.v_height);
         g_primary.fb_double_buffered = false;
         g_primary.fb_back_idx = 0u;
@@ -2845,6 +2893,12 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
     g_primary.fb.height    = static_cast<uint32_t>(vid.v_height);
     g_primary.fb.stride    = static_cast<uint32_t>(vid.v_rowBytes);
     g_primary.fb.size      = static_cast<uint32_t>(vid.v_length ? vid.v_length : (vid.v_rowBytes * vid.v_height));
+    if (g_primary.panel) {
+        g_primary.fb_md=front.memory;
+        g_primary.digital_out_state=1;
+        register_mobile_framebuffer(prov);
+        return g_primary.mfb_instance!=nullptr;
+    }
     g_primary.fb_md        = kpi_IOMemoryDescriptor_withPhysicalAddress(g_primary.fb.phys_addr, g_primary.fb.size, kIODirectionInOut);
 
     g_primary.port = ddc_port;
@@ -3136,6 +3190,7 @@ bool scanout_latched_locked(DisplayState &d) noexcept {
         d.scan_pending = false;
         return true;
     };
+    if (d.panel) return dsi::latched(d.scan_arm_frcnt) && retire(true);
     /* a disabled display channel (DPMS off, mode change) scans nothing out: the armed list is
      * taken when it starts again, and no buffer can tear until then. (INIT/RUN/EOF are phases of a
      * running channel and do not count.) */
@@ -3164,6 +3219,14 @@ void scanout_arm_locked(DisplayState &d, uint32_t idx, Raster layout = {}) noexc
     if (d.blocked()) return;
     d.scan_layout = layout;
     const uint64_t pa = scan_phys(d, idx);
+    if (d.panel) {
+        d.scan_arm_frcnt=dsi::flip(pa);
+        d.scan_front=idx;
+        d.scan_address=pa;
+        d.scan_pending=true;
+        if (!d.blanked && !d.scan_stats.armed) dsi::blank(false);
+        return;
+    }
     d.hvs_primary[5] = (d.hvs_primary[5] & ~0xffu) | static_cast<uint32_t>((pa >> 32) & 0xffu); /* PTR0 upper addr */
     d.hvs_primary[6] = static_cast<uint32_t>(pa & 0xffffffffu);                                 /* PTR1 */
     asm volatile("dsb sy" ::: "memory");
@@ -3245,7 +3308,7 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
     FlipWait wait;
     while (!scanout_latched_locked(d)) {
         if (now_usec() - start >= timeout_us) {
-            if (dual_displays_published()) {
+            if (d.panel || dual_displays_published()) {
                 // Both buffers may still be in use. Leave the armed flip in
                 // place so a later swap can acquire the back buffer safely.
                 kpi_IOLockUnlock(d.fb_lock);
@@ -3269,7 +3332,17 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
             return ScanoutResult::kUnavailable;
         }
         waited = true;
-        if (g_hvs_irq_enabled) {
+        if (d.panel) {
+            uint64_t ticks=0,delta=0;
+            kpi_clock_get_uptime(&ticks);
+            const auto elapsed=now_usec()-start;
+            kpi_nanoseconds_to_absolutetime((timeout_us>elapsed ? timeout_us-elapsed : 1)*1000,&delta);
+            const int result=kpi_assert_wait_deadline(&d.scan_pending,0,ticks+delta);
+            if (dsi::latched(d.scan_arm_frcnt))
+                kpi_thread_wakeup_prim(&d.scan_pending,false,kThreadAwakened);
+            kpi_IOLockUnlock(d.fb_lock);
+            if (result==kThreadWaiting) (void)kpi_thread_block(nullptr);
+        } else if (g_hvs_irq_enabled) {
             const uint64_t elapsed = now_usec() - start;
             const uint64_t rem_us = (elapsed < timeout_us) ? (timeout_us - elapsed) : 1u;
             const uint32_t eof_bit = hvs_eof_bit(d.hvs_ch);
@@ -3331,6 +3404,10 @@ static void scanout_release_for_display(DisplayState &d, uintptr_t owner) noexce
      * is still dropped) */
     if (!d.fb_lock || owner == 0u) return;
     kpi_IOLockLock(d.fb_lock);
+    if (d.scan_owner == owner && d.panel) {
+        // Keep the last front buffer pinned across WindowServer restarts.
+        d.scan_owner=0;
+    }
     if (d.scan_owner == owner) {
         const bool placed = d.desktop_area.width != 0;
         d.desktop_area = {};

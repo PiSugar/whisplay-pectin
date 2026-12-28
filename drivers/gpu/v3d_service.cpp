@@ -20,6 +20,7 @@
 
 #include "v3d_service.hpp"
 #include "display_bcm2712.hpp"
+#include "rp1_dsi.hpp"
 #include "submission.hpp"
 #include "service_class.hpp"
 #include "vc_mailbox.hpp"
@@ -306,7 +307,7 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                 return v3d::import_iosurface(static_cast<uint32_t>(args->scalarInput[0]), task,
                                              uc_owner(self), buffer);
             });
-        case PECTIN_FRAMEBUFFER_INFO: {  /* GET_FB_INFO([display]) -> [0]=framebuffer generation (HDMI hot-plug), [1]=w, [2]=h, [3]=stride, [4]=size[, [5]=nits of white in HDR10, 0 in SDR] */
+        case PECTIN_FRAMEBUFFER_INFO: {  /* GET_FB_INFO([display]) -> [0]=framebuffer generation (HDMI hot-plug), [1]=w, [2]=h, [3]=stride, [4]=size[, [5]=nits of white in HDR10, 0 in SDR[, [6]=panel rotation in degrees]] */
             if (!args->scalarOutput || args->scalarOutputCount < 5u) return kIOReturnBadArgument;
             display::FramebufferDesc fb{};
             /* not the physical address: a generation that changes when the framebuffer is replaced */
@@ -316,7 +317,10 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
             args->scalarOutput[3] = fb.stride;
             args->scalarOutput[4] = fb.size;
             if (args->scalarOutputCount > 5u) args->scalarOutput[5] = fb.hdr_white;
-            args->scalarOutputCount = args->scalarOutputCount > 5u ? 6u : 5u;
+            if (args->scalarOutputCount >= 7u) {
+                args->scalarOutput[6]=fb.rotation;
+                args->scalarOutputCount=7u;
+            } else args->scalarOutputCount = args->scalarOutputCount > 5u ? 6u : 5u;
             return kIOReturnSuccess;
         }
         case PECTIN_FRAMEBUFFER_VA:
@@ -834,6 +838,12 @@ void update_perf_stats() noexcept {
     put_u64("In use system memory", cur.alloc_bytes);
     put_u64("Alloc system memory", cur.alloc_bytes);
     put_u64("In use system memory (driver)", cur.alloc_bytes);
+    const auto panel = dsi::stats();
+    if (panel.frames) {
+        put_u64("PectinDSIFrames", panel.frames);
+        put_u64("PectinDSIUnderflows", panel.underflows);
+        put_u64("PectinDSIDMAErrors", panel.errors);
+    }
     put_u64("PectinPrimaryFlipsArmed", display_stats.armed);
     put_u64("PectinPrimaryFlipsConfirmed", display_stats.confirmed);
     put_u64("PectinPrimaryFlipsUncertain", display_stats.uncertain);

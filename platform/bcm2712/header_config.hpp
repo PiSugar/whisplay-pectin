@@ -1,6 +1,8 @@
 #pragma once
 #include "firmware_tree.hpp"
 #include "rp1_targets.hpp"
+#include "rp1_priority.hpp"
+#include "whisplay.hpp"
 #include "rp1_interrupts.hpp"
 
 namespace pectin::header {
@@ -16,13 +18,18 @@ constexpr uint32_t uartOffset(unsigned i) { return 0x30000 + 0x4000*i; }
 struct Config {
     uint32_t reserved, conflict, busClock, i2cHz, spiHz[2];
     uint8_t uarts, flow;
-    bool valid, interruptMap;
+    bool valid, interruptMap, display0, whisplayAudio, panelReady, dsiTest;
+    uint32_t touchHz, panelRotation;
+    rp1::Priority priority;
     Target *targets;
     void reserve(uint32_t pins) {
         conflict |= reserved & pins;
         reserved |= pins;
     }
     void resolve() {
+        if (conflict & whisplay::panelPins) panelReady=dsiTest=false;
+        if (conflict & whisplay::touchPins) touchHz=0;
+        if (conflict & (whisplay::audioPins | i2cPins)) whisplayAudio=false;
         if (conflict & spiPins) spiHz[0]=spiHz[1]=0;
         if (conflict & i2cPins) i2cHz=0;
         for (unsigned i=0; i<5; ++i)
@@ -56,9 +63,11 @@ constexpr SerialGroup groups[] = {
 };
 
 inline constexpr unsigned kI2cVector = 9u;
+inline constexpr unsigned kTouchVector = 11u;
 inline constexpr unsigned kSpiVector = 10u;
 
 constexpr unsigned source(unsigned vector) {
+    if (vector == kTouchVector) return 13;
     return vector == 0 ? 0 : vector == 1 ? 25 : vector == kI2cVector ? 8 : vector == kSpiVector ? 19 : 40 + vector;
 }
 static_assert(source(kI2cVector) == 8 && source(kSpiVector) == 19);
@@ -125,6 +134,30 @@ inline Config discover(firmware::Tree t, bool headerConsole,Target *targets=null
                 }
             }
         }
+    }
+    c.display0=whisplay::ownsDisplay(t);
+    if (c.display0) {
+        const auto rotation=t.get(whisplay::panel,"rotation");
+        c.panelRotation=rotation.bytes && rotation.size!=4 ? UINT32_MAX : number(rotation);
+        c.panelReady=uartClock && c.interruptMap && c.panelRotation==90 &&
+            cells(t.get(whisplay::dsi,"interrupts"),{47u,4u}) &&
+            whisplay::displayWiring(t,g,clk,oscillator);
+        if (c.panelReady) c.priority=rp1::Priority::discover(t);
+        c.dsiTest=c.panelReady && whisplay::testRequested(t.get("/chosen","bootargs"));
+        if (cells(t.get(whisplay::panel,"reset-gpios"),{g,4u,1u})) c.reserve(1u<<4);
+        if (cells(t.get(whisplay::panel,"ledc-gpios"),{g,22u,0u})) c.reserve(1u<<22);
+    }
+    if (c.display0 && (c.panelRotation==0 || c.panelRotation==90) &&
+        c.interruptMap && c.busClock && whisplay::touchWiring(t,g,clk)) {
+        const auto hz=number(t.get(whisplay::bus,"clock-frequency"));
+        if (hz==100000 || hz==400000) {
+            c.touchHz=hz;
+            c.reserve(whisplay::touchPins);
+        }
+    }
+    if (c.i2cHz && whisplay::audioWiring(t)) {
+        c.whisplayAudio=true;
+        c.reserve(whisplay::audioPins);
     }
     c.resolve();
     return c;

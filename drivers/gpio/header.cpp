@@ -1,7 +1,9 @@
+#include "rp1_dsi.hpp"
 #include "header.hpp"
 #include "controller.hpp"
 #include "requests.hpp"
 #include "edges.hpp"
+#include "cam_rp1_regs.hpp"
 #include "transaction.hpp"
 #include "ssi.hpp"
 #include "boot_device.hpp"
@@ -24,7 +26,7 @@ bool Interrupts::prepare(uint64_t base) {
 }
 
 bool Interrupts::route(unsigned vector, IOInterruptHandlerFn handler, void *argument) {
-    if ((vector > 5 && vector != kI2cVector && vector != kSpiVector) || !nub || (enabled & bit(vector))) return false;
+    if ((vector > 5 && vector != kI2cVector && vector != kSpiVector && vector != kTouchVector) || !nub || (enabled & bit(vector))) return false;
     auto *owner = reinterpret_cast<OSObject *>(nub);
     if (kpi_IOService_registerInterrupt(nub, vector, owner, handler, argument)) return false;
     if (kpi_IOService_enableInterrupt(nub, vector)) {
@@ -48,13 +50,15 @@ Connection &connection(void *client) {
     return *reinterpret_cast<Connection *>(end-sizeof(Connection));
 }
 
-void i2cInterrupt(OSObject *, void *, IOService *, int) {
+void i2cInterrupt(OSObject *, void *, IOService *, int vector) {
     auto &b = *board;
     kpi_IOSimpleLockLock(b.edgeLock);
-    b.wire.wr32(i2c::kDwIcIntrMask, 0);
-    b.i2cIrq = true;
-    b.irq.acknowledge(kI2cVector);
-    kpi_thread_wakeup_prim(&b.i2cIrq, false, kThreadAwakened);
+    const bool touch=vector==int(kTouchVector);
+    auto &flag=touch ? b.touchIrq : b.i2cIrq;
+    (touch ? b.touchWire : b.wire).wr32(i2c::kDwIcIntrMask, 0);
+    flag = true;
+    b.irq.acknowledge(touch ? kTouchVector : kI2cVector);
+    kpi_thread_wakeup_prim(&flag, false, kThreadAwakened);
     kpi_IOSimpleLockUnlock(b.edgeLock);
 }
 
@@ -89,6 +93,91 @@ void waitBusIrq(MmioRegion &reg, uint32_t maskOff, uint32_t rawOff, bool &flag,
     reg.wr32(maskOff, 0);
 }
 
+// Only the GT911 work loop owns I2C6. The header user client stays on I2C1.
+bool touchTransfer(const uint8_t *tx, unsigned writes, uint8_t *rx, unsigned reads) {
+    auto &b=*board;
+    auto wait=[&b](uint32_t mask, uint64_t remaining) {
+        waitBusIrq(b.touchWire,i2c::kDwIcIntrMask,i2c::kDwIcRawIntrStat,b.touchIrq,mask,remaining);
+    };
+    return i2c::transfer(b.touchWire,now_usec,b.config.busClock,b.config.touchHz,0x5d,
+                         tx,writes,rx,reads,wait)==i2c::Result::success;
+}
+
+void startTouch(Controller &b, uint64_t base) {
+    using namespace whisplay;
+    MmioRegion io, pads;
+    if (!b.config.touchHz || !(b.irq.enabled&1) ||
+        !io.map(base+cam::kRp1IoBank2Offset,0x200) ||
+        !pads.map(base+cam::kRp1PadsBank2Offset,0x200) ||
+        !b.touchWire.map(base+cam::kCamPorts[0].i2c_offset,0x1000) ||
+        b.touchWire.rd32(0xfc)!=0x44570140u || (b.touchWire.rd32(i2c::kDwIcStatus)&i2c::kDwStatusActivity)) return;
+    uint32_t ctrl[2], pad[2];
+    for (unsigned i=0;i<2;++i) {
+        ctrl[i]=io.rd32(cam::bank2_gpio_ctrl_off(38+i));
+        pad[i]=pads.rd32(cam::bank2_pad_off(38+i));
+        const auto fn=ctrl[i]&31;
+        if (pad[i]==UINT32_MAX || ctrl[i]==UINT32_MAX || (fn!=31 && fn!=5 && fn!=cam::kFuncselI2cBank2)) return;
+    }
+    b.touchWire.wr32(i2c::kDwIcIntrMask,0);
+    if (!b.irq.route(kTouchVector,i2cInterrupt,nullptr)) return;
+    for (unsigned i=0;i<2;++i) {
+        pads.wr32(cam::bank2_pad_off(38+i),(pad[i]&~(cam::kPadOutDisable|cam::kPadPullDownEnable)) |
+                  cam::kPadInputEnable | cam::kPadPullUpEnable | cam::kPadSchmittEnable);
+        io.wr32(cam::bank2_gpio_ctrl_off(38+i),(ctrl[i]&~31u)|cam::kFuncselI2cBank2);
+    }
+    auto &pins=b.bank;
+    const auto oldReset=pins.save(reset), oldInt=pins.save(interrupt);
+    pins.mux(reset,5,RP1NoPull,true,false);
+    pins.mux(interrupt,5,RP1NoPull,true,false);
+    kpi_IOSleep(20);
+    pins.set(reset,true); // INT low selects 0x5d.
+    kpi_IOSleep(60); // Keep INT driven low through T4 and T5 synchronization.
+    pins.mux(interrupt,5,RP1PullUp);
+    kpi_IOSleep(10);
+    const uint8_t query[]={0x81,0x40};
+    uint8_t id[4]{};
+    if (touchTransfer(query,2,id,4) && id[0]=='9' && id[1]=='1' && id[2]=='1' && !id[3] &&
+        gt911::start(touchTransfer)) {
+        vlog("[Pectin] Whisplay Plus: GT911 HID started on I2C6\n");
+        watch(interrupt,true);
+        gt911::checkPending(); // An edge may have preceded watch().
+        return;
+    }
+    pins.restore(interrupt,oldInt);
+    pins.restore(reset,oldReset);
+    for (unsigned i=0;i<2;++i) {
+        io.wr32(cam::bank2_gpio_ctrl_off(38+i),ctrl[i]);
+        pads.wr32(cam::bank2_pad_off(38+i),pad[i]);
+    }
+    vlog("[Pectin] GT911 not started on CAM/DISP0 (ID %02x %02x %02x %02x)\n",id[0],id[1],id[2],id[3]);
+}
+
+i2c::Result headerTransfer(Controller &b, unsigned address, const uint8_t *tx, unsigned writes,
+                           uint8_t *rx, unsigned reads) {
+    auto wait=[&b](uint32_t mask, uint64_t remaining) {
+        if (b.irq.enabled & bit(kI2cVector))
+            waitBusIrq(b.wire,i2c::kDwIcIntrMask,i2c::kDwIcRawIntrStat,b.i2cIrq,mask,remaining);
+    };
+    return i2c::transfer(b.wire,now_usec,b.config.busClock,b.config.i2cHz,address,tx,writes,rx,reads,wait);
+}
+
+// Read only the documented codec ID registers. An ACK alone cannot identify
+// the codec, and no mixer or amplifier is enabled during board discovery.
+void identifyCodec(Controller &b) {
+    if (!b.config.whisplayAudio || !b.config.i2cHz || !(b.irq.enabled&bit(kI2cVector))) return;
+    uint8_t id[2]{};
+    for (unsigned i=0;i<2;++i) {
+        const uint8_t reg=uint8_t(0xfd+i);
+        if (headerTransfer(b,0x10,&reg,1,&id[i],1)!=i2c::Result::success) {
+            vlog("[Pectin] Whisplay Plus: no codec ID at I2C1 0x10 reg %02x\n",reg);
+            return;
+        }
+    }
+    b.codecIdValid=true;
+    b.codecId=(uint32_t(id[0])<<8)|id[1];
+    vlog("[Pectin] Whisplay Plus: I2C1 0x10 codec ID registers FD=%02x FE=%02x\n",id[0],id[1]);
+}
+
 IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out) {
     auto &b=*board;
     auto &c=b.config;
@@ -111,12 +200,7 @@ IOReturn dispatch(void *client, unsigned op, const RP1Request &r, RP1Reply &out)
     }
     if (op==RP1I2CTransfer) {
         if (!c.i2cHz) return kIOReturnOffline;
-        auto wait=[&b](uint32_t mask, uint64_t remUs){
-            if (b.irq.enabled & bit(kI2cVector))
-                waitBusIrq(b.wire, i2c::kDwIcIntrMask, i2c::kDwIcRawIntrStat, b.i2cIrq, mask, remUs);
-        };
-        auto result=i2c::transfer(b.wire,now_usec,c.busClock,c.i2cHz,n,r.bytes,r.writeCount,
-                                  out.bytes,r.readCount,wait);
+        auto result=headerTransfer(b,n,r.bytes,r.writeCount,out.bytes,r.readCount);
         if (result==i2c::Result::noDevice) return kIOReturnNoDevice;
         if (result!=i2c::Result::success) return kIOReturnIOError;
         out.count=r.readCount;
@@ -363,6 +447,10 @@ void publishTargets(Controller &b) {
         kpi_IORegistryEntry_setPropStr(svc,"IOClass",type);
         kpi_IORegistryEntry_setPropStr(svc,"compatible",d->compatible);
         kpi_IORegistryEntry_setPropU64(svc,d->spi ? "ChipSelect" : "I2CAddress",d->address,32);
+        if (b.whisplayDiagnostics && b.config.whisplayAudio && !d->spi && d->address==0x10) {
+            kpi_IORegistryEntry_setPropBool(svc,"CodecIDRead",b.codecIdValid);
+            if (b.codecIdValid) kpi_IORegistryEntry_setPropU64(svc,"CodecIDFDFE",b.codecId,16);
+        }
         if (d->spi) {
             kpi_IORegistryEntry_setPropU64(svc,"MaxClockFrequency",d->hz,32);
             kpi_IORegistryEntry_setPropU64(svc,"SPIMode",d->mode,32);
@@ -443,7 +531,13 @@ void start() noexcept {
         if (c.spiHz[0] || c.spiHz[1]) b.irq.route(kSpiVector, spiInterrupt, nullptr);
         publishSerial();
     } else c.uarts=0;
+    uint32_t serial=0;
+    b.whisplayDiagnostics=(c.touchHz || c.whisplayAudio) &&
+        kpi_PE_parse_boot_argn("serial",&serial,sizeof(serial)) && serial==3;
+    identifyCodec(b);
     publishControllers(b);
+    if (b.gpio.node) startTouch(b,base);
     publishTargets(b);
+    if (b.gpio.node && c.dsiTest) dsi::test(b,base);
 }
 } // namespace pectin::header

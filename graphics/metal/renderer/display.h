@@ -5,6 +5,7 @@ typedef struct {
     uint64_t generation;
     uint32_t width, height, pitch, size;
     uint32_t white;  // nits of the desktop's white in HDR10, 0 in SDR
+    uint32_t rotation;
 } PectinDisplayMode;
 
 typedef struct {
@@ -18,21 +19,25 @@ typedef struct {
 
 static inline bool pectin_display_mode(mach_port_t connection, unsigned index, PectinDisplayMode *mode) {
     const uint64_t which = index;
-    uint64_t info[6] = {0};
-    uint32_t count = 6;
+    uint64_t info[7] = {0};
+    uint32_t count = 7;
     if (IOConnectCallScalarMethod(connection, PECTIN_FRAMEBUFFER_INFO, &which, 1,
-                                  info, &count) != KERN_SUCCESS || count != 6) return false;
+                                  info, &count) != KERN_SUCCESS || (count != 6 && count != 7)) return false;
     for (unsigned i = 1; i < 5; ++i)
         if (!info[i] || info[i] > UINT32_MAX) return false;
     // The scanout target holds one BGRA8 or BGR10A2 word per pixel, possibly with row padding.
     if (info[3] < 4 * info[1] || info[4] < info[3] * info[2]) return false;
-    *mode = (PectinDisplayMode){info[0], info[1], info[2], info[3], info[4], (uint32_t)info[5]};
+    // Six-word replies predate panel rotation. Only tightly packed SDR
+    // targets can be interpreted as a transposed raster of the same size.
+    if (count == 6) info[6] = 0;
+    if (info[6] && (info[6] != 90 || info[3] != 4 * info[1] || info[5])) return false;
+    *mode = (PectinDisplayMode){info[0], info[1], info[2], info[3], info[4], (uint32_t)info[5], (uint32_t)info[6]};
     return true;
 }
 
 static inline bool pectin_same_mode(PectinDisplayMode a, PectinDisplayMode b) {
     return a.generation == b.generation && a.width == b.width && a.height == b.height &&
-           a.pitch == b.pitch && a.size == b.size;
+           a.pitch == b.pitch && a.size == b.size && a.rotation == b.rotation;
 }
 
 // The driver keeps its buffers when the mode changes, and mapping a buffer again returns the mapping

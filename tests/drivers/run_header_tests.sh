@@ -51,3 +51,19 @@ for source in "${firmware%/*}"/bcm2712*.dtb; do
     "$work/tree" "$source" "$work/on" "$work/debug" "$work/conflict" "$work/miswired" "$work/disabled"
     echo "PASS ${source##*/} header configuration"
 done
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+  -Idrivers/wifi -Iplatform/bcm2712 tests/drivers/whisplay_tree_test.cpp -o "$work/whisplay"
+dtc -@ -I dts -O dtb -o "$work/plus.dtbo" platform/bcm2712/overlays/whisplay-plus.dts
+for source in "${firmware%/*}"/bcm2712*-rpi-5-b.dtb; do
+    fdtoverlay -i "$source" -o "$work/plus.dtb" "$work/plus.dtbo"
+    cp "$work/plus.dtb" "$work/display-test.dtb"
+    fdtput -p -t s "$work/display-test.dtb" /chosen bootargs "console=serial0,115200 root=PARTUUID=test pectin_dsi_test=1"
+    "$work/whisplay" "$source" "$work/plus.dtb" "$work/display-test.dtb"
+    echo "PASS ${source##*/} Whisplay Plus"
+done
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+  -Idrivers/gpio tests/drivers/gt911_test.cpp -o "$work/gt911"
+"$work/gt911"
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+  -Idrivers/display tests/drivers/rp1_dsi_test.cpp -o "$work/dsi"
+"$work/dsi"

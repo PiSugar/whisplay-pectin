@@ -15,6 +15,7 @@ import importlib.util
 from pathlib import Path
 
 SYMS = [
+    ("kpi_IOHIDEventService_dispatchDigitizerEvent", "__ZN17IOHIDEventService22dispatchDigitizerEventEyjjbjiiiiiij"),
     ("kpi_pwrbtn_vtable_IOHIDEventService", "__ZTV17IOHIDEventService"),
     ("kpi_pwrbtn_gMetaClass_IOHIDEventService", "__ZN17IOHIDEventService10gMetaClassE"),
     ("kpi_pwrbtn_IOHIDEventService_ctor", "__ZN17IOHIDEventServiceC2EPK11OSMetaClass"),

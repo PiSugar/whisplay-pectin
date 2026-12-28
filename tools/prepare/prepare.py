@@ -129,6 +129,7 @@ def main():
     parser.add_argument("--uart-log", choices=layout.UART_LOGS, default="brief")
     parser.add_argument("--uart-console", choices=layout.UART_CONSOLES, default="debug")
     parser.add_argument("--fan-curve", choices=layout.FAN_CURVES, default="default")
+    parser.add_argument("--whisplay-plus", action="store_true")
     parser.add_argument("--intel-apps", action="store_true")
     parser.add_argument("--runtime", type=Path)
     args = parser.parse_args()
@@ -165,7 +166,8 @@ def main():
             layout.assemble(args.work, directory, runtime, args.size, args.account,
                             auto_login=args.auto_login, ssh=args.ssh, ssh_key=args.ssh_key,
                             hdmi_boot=args.hdmi_boot, uart_log=args.uart_log,
-                            uart_console=args.uart_console, fan_curve=args.fan_curve, intel=args.intel_apps)
+                            uart_console=args.uart_console, fan_curve=args.fan_curve,
+                            whisplay_plus=args.whisplay_plus, intel=args.intel_apps)
 
 
 if __name__ == "__main__":

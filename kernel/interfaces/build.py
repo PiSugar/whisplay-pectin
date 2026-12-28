@@ -81,7 +81,7 @@ SOURCES = [
     "pwrbtn_bcm2712.cpp",
     "smc_pi5.cpp",
     "boot_device.cpp",
-    "header.cpp",
+    "rp1_dsi.cpp", "gt911_service.cpp", "header.cpp",
     "rp1_msi.cpp",
     "pl011.cpp",
     "apple_block_raw.cpp",
@@ -355,7 +355,7 @@ def main() -> None:
     # Fit the drivers in the fixed image budget. Header and discovery code
     # use -Oz, the V3D queue and service use -Os, and block I/O keeps -O2.
     compact = {
-        "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_uvc_bridge.cpp",
+        "rp1_dsi.cpp", "gt911_service.cpp", "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_uvc_bridge.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
         "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp",
         "pwrbtn_bcm2712.cpp", "rtc_bcm2712.cpp", "fan_rp1.cpp", "smc_pi5.cpp", "nvram_controller.cpp",
