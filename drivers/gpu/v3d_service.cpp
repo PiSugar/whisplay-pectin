@@ -396,10 +396,16 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
             return kIOReturnSuccess;
         }
         case PECTIN_FLIP_SCANOUT: {  /* SCANOUT_FLIP */
-            if (args->scalarInputCount < 1u || !args->scalarInput) return kIOReturnBadArgument;
+            const auto *in = args->scalarInput;
+            const auto count = args->scalarInputCount;
+            if (!in || (count != 1 && count != 2) || in[0] > 1) return kIOReturnBadArgument;
+            const bool panel = count == 2;
+            if (panel && (!in[1] || in[1] > UINT32_MAX)) return kIOReturnBadArgument;
             uint32_t frame = 0u;
-            const display::ScanoutResult r =
-                display::scanout_flip(uc_owner(self), static_cast<uint32_t>(args->scalarInput[0]), &frame);
+            const auto r = panel
+                ? display::panel_picture(uc_owner(self), uint32_t(in[0]), client_task(self), uint32_t(in[1]))
+                : display::scanout_flip(uc_owner(self), uint32_t(in[0]), &frame);
+            if (panel) args->scalarOutputCount = 0;
             if (args->scalarOutput && args->scalarOutputCount >= 1u) {
                 args->scalarOutput[0] = frame;
                 args->scalarOutputCount = 1u;
@@ -841,6 +847,9 @@ void update_perf_stats() noexcept {
     const auto panel = dsi::stats();
     if (panel.frames) {
         put_u64("PectinDSIFrames", panel.frames);
+        put_u64("PectinDSICommits", display_stats.panelCommits);
+        put_u64("PectinDSISwaps", display_stats.panelSwaps);
+        put_u64("PectinDSIMatches", display_stats.panelMatches);
         put_u64("PectinDSIUnderflows", panel.underflows);
         put_u64("PectinDSIDMAErrors", panel.errors);
     }

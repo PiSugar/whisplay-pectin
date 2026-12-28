@@ -133,6 +133,7 @@ struct DisplayState {
     bool scan_broken = false;      /* setup failed or a flip was never taken over: single buffer */
     uintptr_t scan_owner = 0u;     /* the one client that flips (WindowServer's) */
     ScanoutStats scan_stats{};
+    dsi::Picture picture{};
     uint64_t scan_waits = 0ULL;
     uint32_t port = 0u;
     uint32_t firmware_index = 0u;
@@ -194,6 +195,7 @@ bool dual_swaps_active() noexcept {
     return __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE) != 0u;
 }
 
+void panel_swap(DisplayState &d, void *owner, uint32_t sid) noexcept;
 void register_dual_boot_display() noexcept;
 struct MfbUcState;
 IOReturn present_display_swap(MfbUcState *, uint32_t) noexcept;
@@ -1911,6 +1913,7 @@ IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size
                 const uint64_t count = (__atomic_load_n(&g_desktop_swap, __ATOMIC_RELAXED) >> 32) + 1u;
                 __atomic_store_n(&g_desktop_swap, count << 32 | sids[0], __ATOMIC_RELEASE);
             }
+            if (d.panel) panel_swap(d, st->owner, sids[0]);
             place_desktop(d, scanout::destination(in, 0u));
         }
         // Commit the hardware cursor plane before any blocking desktop VBlank/GPU wait
@@ -3369,6 +3372,8 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
         }
     }
     if (waited) ++d.scan_waits;
+    // The GPU may start overwriting the back buffer as soon as we return.
+    if (d.panel) d.picture.invalidate();
     out.index = d.scan_front ^ 1u;
     out.front = d.scan_front;
     out.phys = scan_phys(d, out.index);
@@ -3378,7 +3383,8 @@ static ScanoutResult scanout_acquire_for_display(DisplayState &d, uintptr_t owne
 }
 
 static ScanoutResult scanout_flip_for_display(DisplayState &d, uintptr_t owner, uint32_t index,
-                                              uint32_t *out_frame, Raster layout = {}) noexcept {
+                                              uint32_t *out_frame, Raster layout = {},
+                                              dsi::Picture picture = {}) noexcept {
     if (index > 1u || !d.scan1.valid() || !d.fb_lock) return ScanoutResult::kUnavailable;
     kpi_IOLockLock(d.fb_lock);
     if (d.scan_broken || d.blocked() || !d.scan1.valid()) { kpi_IOLockUnlock(d.fb_lock); return ScanoutResult::kUnavailable; }
@@ -3387,6 +3393,14 @@ static ScanoutResult scanout_flip_for_display(DisplayState &d, uintptr_t owner, 
     if (index == d.scan_front || !scanout_latched_locked(d)) {
         kpi_IOLockUnlock(d.fb_lock);
         return ScanoutResult::kBadState;
+    }
+    if (d.panel) {
+        d.picture = picture;
+        if (picture.surface) {
+            ++d.scan_stats.panelCommits;
+            kpi_IOLockUnlock(d.fb_lock);
+            return ScanoutResult::kOk;
+        }
     }
     scanout_arm_locked(d, index, layout);
     d.scan_stats.arm();
@@ -3405,6 +3419,7 @@ static void scanout_release_for_display(DisplayState &d, uintptr_t owner) noexce
     if (!d.fb_lock || owner == 0u) return;
     kpi_IOLockLock(d.fb_lock);
     if (d.scan_owner == owner && d.panel) {
+        d.picture.invalidate();
         // Keep the last front buffer pinned across WindowServer restarts.
         d.scan_owner=0;
     }
@@ -3447,6 +3462,26 @@ ScanoutResult scanout_acquire(uintptr_t owner, uint64_t timeout_us, ScanoutBuffe
 
 ScanoutResult scanout_flip(uintptr_t owner, uint32_t index, uint32_t *out_frame) noexcept {
     return scanout_flip_for_display(g_primary, owner, index, out_frame);
+}
+
+ScanoutResult panel_picture(uintptr_t owner, uint32_t index, void *task, uint32_t sid) noexcept {
+    if (!task || !owner || !sid || !g_primary.panel) return ScanoutResult::kBadState;
+    return scanout_flip_for_display(g_primary, owner, index, nullptr, {}, {task, sid});
+}
+
+namespace {
+void panel_swap(DisplayState &d, void *owner, uint32_t sid) noexcept {
+    if (!d.fb_lock) return;
+    kpi_IOLockLock(d.fb_lock);
+    ++d.scan_stats.panelSwaps;
+    if (d.picture.consume(owner, sid) && !d.scan_pending && !d.blocked() &&
+        !d.scan_broken && d.scan1.valid()) {
+        ++d.scan_stats.panelMatches;
+        scanout_arm_locked(d, d.scan_front ^ 1u);
+        d.scan_stats.arm();
+    }
+    kpi_IOLockUnlock(d.fb_lock);
+}
 }
 
 void scanout_release(uintptr_t owner) noexcept {

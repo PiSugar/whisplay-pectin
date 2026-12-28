@@ -249,18 +249,23 @@ has not been retested with the priority map enabled.
 
 ## Finder hover and screen recording on 26B131
 
-Two issues remain after enabling PCIe priority forwarding. Neither has
-a verified fix.
+The Finder regression and the screen recording failure are separate tests.
 
 - In Finder, open Applications in icon view with the sidebar and Dock
   visible. Move the pointer in and out of the toolbar view controls,
-  Back button and Search without clicking. The sidebar can briefly darken,
+  Back button and Search without clicking. Previously the sidebar briefly darkened,
   sometimes together with the left end of the Dock. Watch a stationary
   icon and the wallpaper for comparison. The effect persisted with Reduce
   Transparency enabled. Restore the original preference after testing.
   During a 40-second sample with 972 additional flips and 2,403 frame
   interrupts, underflows, presentation failures, GPU timeouts and GPU page
   faults remained zero. These counters do not verify composited pixels.
+  With [desktop swaps](runtime.md#desktop-compositing) controlling panel
+  output, a Pi 5 sample recorded 273 additional Metal submissions, 196
+  matching swaps and 196 flips. The operator confirmed stable hover,
+  dragging and scrolling. Check that `PectinPrimaryFlipsArmed` advances
+  with `PectinDSIMatches` during this test. `PectinDSICommits` can advance
+  faster when more than one command buffer contributes to a frame.
 - In the local Screenshot toolbar, record the full screen while reproducing
   the issue. A 1024×768 H.264 recording decoded on a separate Mac yielded
   constant limited-range Y=16, U=0, V=0 in every frame (163 frames).
@@ -268,6 +273,3 @@ a verified fix.
   system recordings to distinguish compositing from scanout artifacts.
   The operator confirmed a normal full-screen still screenshot on the Pi.
   The recording path remains unverified from capture through encoding.
-
-A normal single screenshot cannot exclude a transient defect. Compare the
-same toolbar state across successive composited frames before scanout.

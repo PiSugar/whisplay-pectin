@@ -177,6 +177,18 @@ Compare `boot frame` and `Native KMS boot mode active` in the [UART log](uart.md
 
 ### Desktop compositing
 
+On the rotated [Whisplay Plus panel](whisplay-plus.md), WindowServer on
+26B131 can submit several Metal command buffers for the same desktop
+IOSurface before one IOMobileFramebuffer SwapSubmit. Flipping on each
+commit exposed intermediate layers in Finder. PectinMetal now passes the
+surface ID alongside the back buffer index to selector 17 after V3D
+finishes the conversion. The display driver queues that buffer once,
+when the same task submits the matching primary surface. Acquiring the
+buffer again or closing its owner discards the previous association.
+This keeps rotation and scaling on the GPU, at the cost of converting
+intermediate pictures that may never be scanned out. The single HDMI
+path retains the one-argument flip. Update the kernel and bundle together.
+
 macOS runs here from Apple’s virtual machine kernel. On a virtual display, QuartzCore draws the desktop in 64-bit RGBA16Float. The Pi’s display output reads 32-bit BGRA, so every frame was drawn at twice the size and then converted. The kernel therefore [reports](../kernel/runtime/vmm_identity.hpp) `kern.hv_vmm_present` as 0 to WindowServer, to the brightness service and to the Bluetooth daemon. All other processes still see a virtual machine. WindowServer then draws in BGRA, and the GPU writes finished tiles straight to the display buffer.
 
 This identity changes how the desktop is drawn.

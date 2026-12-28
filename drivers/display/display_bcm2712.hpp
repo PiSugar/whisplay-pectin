@@ -61,6 +61,7 @@ struct PresentationStats {
 struct ScanoutStats {
     uint64_t armed, confirmed, uncertain;
     PresentationStats presentation;
+    uint64_t panelCommits{}, panelMatches{}, panelSwaps{};
 
     // One outstanding flip at most. Cursor-only list changes and
     // resets with no outstanding flip must not advance any counter.
@@ -90,6 +91,7 @@ struct ScanoutBuffer {
 ScanoutResult scanout_acquire(uintptr_t owner, uint64_t timeout_us, ScanoutBuffer &out) noexcept;
 /* Shows buffer `index` from the next frame start on. */
 ScanoutResult scanout_flip(uintptr_t owner, uint32_t index, uint32_t *out_frame) noexcept;
+ScanoutResult panel_picture(uintptr_t owner, uint32_t index, void *task, uint32_t sid) noexcept;
 /* Owner closed: its last frame goes back to buffer 0, which is scanned out again. */
 void scanout_release(uintptr_t owner) noexcept;
 /* The display (0 or 1) that a surface's next picture goes to. 2: not known, or it cannot be drawn there directly. */

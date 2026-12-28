@@ -7,6 +7,19 @@ namespace pectin::dsi {
 void test(header::Controller &, uint64_t base);
 struct Front { uint64_t address; IOMemoryDescriptor *memory; };
 bool desktop(Front &out,void (*frameStart)());
+// Metal commits can each draw part of one CA framebuffer. Only its
+// matching IOMFB desktop swap can consume a completed panel conversion.
+// All transitions are serialized by the display's framebuffer lock.
+struct Picture {
+    void *task{};
+    uint32_t surface{};
+    void invalidate() { *this={}; }
+    bool consume(void *owner, uint32_t sid) {
+        if (!owner || owner != task || !sid || sid != surface) return false;
+        invalidate();
+        return true;
+    }
+};
 struct Stats { uint32_t frames, underflows, errors; };
 Stats stats();
 void blank(bool off);

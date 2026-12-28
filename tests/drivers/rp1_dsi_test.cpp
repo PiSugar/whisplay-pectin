@@ -12,6 +12,18 @@ struct Mock {
 };
 
 int main() {
+    int client, other;
+    Picture picture{&client, 4};
+    assert(!picture.consume(&other, 4) && !picture.consume(&client, 5));
+    assert(!picture.consume(nullptr, 4) && !picture.consume(&client, 0));
+    picture.invalidate(); // acquire for a second commit to the same surface
+    assert(!picture.consume(&client, 4)); // still drawing
+    picture = {&client, 4};
+    assert(picture.consume(&client, 4));
+    assert(!picture.consume(&client, 4)); // duplicate swap
+    picture = {&client, 5};
+    picture.invalidate(); // owner closed
+    assert(!picture.consume(&client, 5));
     struct Registers {
         std::vector<uint32_t> writes;
         void wr32(unsigned reg,uint32_t value) {

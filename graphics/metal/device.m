@@ -11882,7 +11882,7 @@ static PectinV3DTexture *pectin_scanout_texture(PectinV3DDevice *dev, int idx,
 static int pectin_scanout_acquire(uint32_t *outVa, uint8_t **outCpu, uint32_t *outHandle) {
     if (outHandle) *outHandle = 0u;
     if (gDisplay.flipState < 0 || !gDev.conn || !gDisplay.gpuVa) return -1;
-    if (rv_off("flip")) return -1;
+    if (rv_off_word("flip")) return -1;
     uint64_t in = 50000; /* us: a flip is normally taken over within one frame */
     uint64_t out[5] = {0, 0, 0, 0, 0}; uint32_t oc = 5;
     kern_return_t kr = IOConnectCallScalarMethod(gDev.conn, PECTIN_ACQUIRE_SCANOUT, &in, 1, out, &oc);
@@ -11929,10 +11929,12 @@ static void pectin_follow(PectinDisplay *display, BOOL sizeMismatch) {
 }
 static void pectin_fb_follow(BOOL sizeMismatch) { pectin_follow(&gDisplay, sizeMismatch); }
 
-static int64_t pectin_scanout_flip(int idx) {
-    uint64_t in = (uint64_t)idx, out[1] = {0}; uint32_t oc = 1;
-    kern_return_t kr = IOConnectCallScalarMethod(gDev.conn, PECTIN_FLIP_SCANOUT, &in, 1, out, &oc);
+static int64_t pectin_scanout_flip(int idx, uint32_t sid) {
+    uint64_t in[] = {(uint64_t)idx, sid};
+    uint64_t out[1] = {0}; uint32_t oc = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(gDev.conn, PECTIN_FLIP_SCANOUT, in, sid ? 2 : 1, sid ? NULL : out, sid ? NULL : &oc);
     if (kr == KERN_SUCCESS) {
+        if (sid) return -1; // Staged only. There is no arm timestamp or frame number yet.
         if (++gDev.flips <= 3) PECTIN_PRESENT_LOG("flip #%llu -> buffer %d (frame %llu)", (unsigned long long)gDev.flips, idx, (unsigned long long)out[0]);
         return oc ? (int64_t)out[0] : -1;
     } else if (kr == (kern_return_t)0xe00002c7) { /* kIOReturnUnsupported: the kernel went back to one buffer */
@@ -12203,7 +12205,11 @@ static int pectin_present_timing_fd(void) {
         int64_t flipFrame = -1;
         if (scanIdx >= 0 && (directPresented || tfuPresented || cpuPresented)) {
             __sync_synchronize();
-            flipFrame = pectin_scanout_flip(scanIdx);
+            // WindowServer can finish the same CA framebuffer over several commits.
+            // On the rotated panel, stage each conversion until IOMFB names it.
+            const uint32_t sid = gDisplay.mode.rotation && _presentTex->_iosurface
+                ? IOSurfaceGetID(_presentTex->_iosurface) : 0;
+            flipFrame = pectin_scanout_flip(scanIdx, sid);
         }
         if (gIsWindowServer && !PECTIN_GRAPHICS_DIAGNOSTICS) mfcs_perf_take(NULL);
         if (gIsWindowServer && PECTIN_GRAPHICS_DIAGNOSTICS) {
