@@ -117,7 +117,10 @@ during testing, including one after correcting the transmitter mask.
 The cause is unknown.
 
 The microphone uses a second IOAudioFamily engine at 48 kHz with two
-24-bit channels. RP1 DMA channel 1 reads SDI0 through RX handshake 31.
+24-bit channels. Both ES8389 differential inputs use +42 dB analog gain
+and 0 dB digital gain. This raises quiet speech by 9 dB over the previous
+setting and reduces headroom for loud sounds by the same amount.
+RP1 DMA channel 1 reads SDI0 through RX handshake 31.
 The engines share clocks and have separate sample buffers. Opening input
 starts the receive channel and unmutes the ADC. Closing input mutes the
 ADC and clears the receive buffer after DMA stops. macOS controls access
@@ -136,7 +139,8 @@ seconds starting one second into the test. Compare both channels with
 the quiet intervals, check sample timestamps and verify the two DMA
 error counters and `WhisplayDMAEnable` are zero after the engines stop.
 
-On the reference Pi 5, macOS selected Whisplay Plus Microphone as the
+With the earlier +33 dB input gain on the reference Pi 5, macOS
+selected Whisplay Plus Microphone as the
 default input and Whisplay Plus as the default output. AVAudioEngine
 captured 240,000 stereo frames in five seconds without timestamp gaps.
 The 650 Hz component was approximately −38 and −39 dBFS on the two
