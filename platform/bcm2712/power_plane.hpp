@@ -29,6 +29,7 @@ extern "C" {
 void kpi_IOService_PMinit(pectin::IOService *);
 void kpi_IOService_joinPMtree(pectin::IOService *parent, pectin::IOService *child);
 pectin::IOService *kpi_IOService_getPMRootDomain();
+void kpi_IOPMrootDomain_requestUserActive(pectin::IOService *root, pectin::IOService *driver, const char *reason);
 pectin::IOReturn kpi_IOService_registerPowerDriver(pectin::IOService *self, pectin::IOService *driver,
                                                    pectin::power::State *states, unsigned long count);
 void kpi_IOService_makeUsable(pectin::IOService *);

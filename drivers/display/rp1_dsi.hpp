@@ -23,6 +23,18 @@ struct Picture {
 struct Stats { uint32_t frames, underflows, errors; };
 Stats stats();
 void blank(bool off);
+constexpr uint32_t fullBrightness=1u<<16;
+// GPIO22 is active high. Use the 2 ms period of Whisplay's pwm-gpio overlay.
+struct Backlight {
+    static constexpr unsigned period=2000;
+    uint32_t level=fullBrightness;
+    bool off=true;
+    unsigned highTime() const {
+        return off ? 0 : (level*period+fullBrightness/2)/fullBrightness;
+    }
+};
+bool setBrightness(uint32_t level);
+uint32_t brightness();
 uint32_t flip(uint64_t physical);
 bool latched(uint32_t sequence);
 

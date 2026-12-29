@@ -56,6 +56,20 @@ int main() {
         assert(!pointer.held && !pointer.waiting);
     }
     assert(count==8);
+    assert(!pointer.beginWake(f,true) && !pointer.beginWake(last,false));
+    assert(pointer.beginWake(last,true));
+    pointer.update(last,emit);
+    assert(!pointer.beginWake(reordered,true));
+    pointer.update(reordered,emit);
+    assert(!pointer.beginWake(last,false));
+    pointer.update(last,emit);
+    pointer.update(f,emit);
+    assert(count==8 && !pointer.waiting && !pointer.held);
+    pointer.update(last,emit);
+    assert(!pointer.beginWake(reordered,true));
+    pointer.update(reordered,emit);
+    pointer.update(f,emit);
+    assert(count==12 && !pointer.held && !pointer.waiting);
     ack=false;
     status=0;
     assert(read(transfer,f)==Result::idle && !ack);
@@ -86,5 +100,5 @@ int main() {
     packets[9]=0xdf;
     for (unsigned i=2;i<5;++i) packets[8*i]=i+1;
     assert(f.decode(packets,5) && f.count==5);
-    puts("PASS GT911 reports, releases, bounds and acknowledgements");
+    puts("PASS GT911 reports, display wake, releases, bounds and acknowledgements");
 }

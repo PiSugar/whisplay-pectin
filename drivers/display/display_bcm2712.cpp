@@ -2455,11 +2455,19 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
             ret = kIOReturnSuccess;
             break;
         }
-        case 67u: {  /* SPLCGetBrightness -> 1.0 (16.16) */
+        case 66u: {  /* SPLCSetBrightness */
+            if (!d.panel) ret = kIOReturnSuccess;
+            else if (!args->scalarInput || !args->scalarInputCount || args->scalarInput[0]>dsi::fullBrightness)
+                ret = kIOReturnBadArgument;
+            else if (dsi::setBrightness(uint32_t(args->scalarInput[0])))
+                ret = kIOReturnSuccess;
+            break;
+        }
+        case 67u: {  /* SPLCGetBrightness (16.16) */
             if (!args->scalarOutput || args->scalarOutputCount < 1u) {
                 ret = kIOReturnBadArgument;
             } else {
-                args->scalarOutput[0] = 0x10000ULL;
+                args->scalarOutput[0] = d.panel ? dsi::brightness() : 0x10000ULL;
                 args->scalarOutputCount = 1u;
                 ret = kIOReturnSuccess;
             }
@@ -2594,7 +2602,6 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
         case 43u:  /* SetRenderingAngle */
         case 44u:  /* SetOverscanSafeRegion */
         case 50u:  /* SetBrightnessCorrection */
-        case 66u:  /* SPLCSetBrightness */
         case 73u:  /* SetTagMask */
         case 87u:  /* AnnounceNextSwapPTS */
         case 88u:  /* MapDisplayType (macOS 27 WindowServer hook) */

@@ -72,6 +72,14 @@ struct Pointer {
     Point point{};
     bool held=false, waiting=false;
 
+    // Consume the entire waking gesture, even if scanout resumes before
+    // lift-off. An existing drag still needs its normal button-up event.
+    bool beginWake(const Frame &frame, bool woke) {
+        if (!woke || !frame.count || held || waiting) return false;
+        waiting=true;
+        return true;
+    }
+
     template<class Emit>
     void update(const Frame &frame, Emit emit) {
         if (held && !frame.contains(point.id)) {

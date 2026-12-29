@@ -4,6 +4,7 @@
 #include "controller.hpp"
 #include "requests.hpp"
 #include "edges.hpp"
+#include "wake_source.hpp"
 #include "cam_rp1_regs.hpp"
 #include "transaction.hpp"
 #include "ssi.hpp"
@@ -141,6 +142,8 @@ void startTouch(Controller &b, uint64_t base) {
         gt911::start(touchTransfer)) {
         vlog("[Pectin] Whisplay Plus: GT911 HID started on I2C6\n");
         watch(interrupt,true);
+        // INT is on GPIO bank 0. The I2C completion vector only fires after a read.
+        if (power::ends_sleep(rp1::msi::intid(0))) vlog("[Pectin] GT911 GPIO bank 0 ends sleep\n");
         gt911::checkPending(); // An edge may have preceded watch().
         return;
     }

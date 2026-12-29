@@ -3,6 +3,7 @@
 #include "gt911_service.hpp"
 #include "gt911.hpp"
 #include "controller.hpp"
+#include "power_plane.hpp"
 #include "pwrbtn_kpi_slots.hpp"
 
 namespace pectin::gt911 {
@@ -33,6 +34,8 @@ IOWorkLoop *loop;
 IOTimerEventSource *timer;
 Transfer bus;
 Pointer pointer;
+bool wakePending;
+uint32_t wakes;
 uint32_t interrupts, frames, timeouts, errors, invalid, dispatches;
 uint64_t published;
 
@@ -47,6 +50,7 @@ void snapshot() {
     published=now;
     diagnostic("GT911Interrupts",__atomic_load_n(&interrupts,__ATOMIC_RELAXED));
     diagnostic("GT911Frames",frames);
+    diagnostic("GT911Wakes",wakes);
     diagnostic("GT911Timeouts",timeouts);
     diagnostic("GT911IOErrors",errors);
     diagnostic("GT911Invalid",invalid);
@@ -65,6 +69,7 @@ bool handleStart(void *self, IOService *provider) {
 }
 
 void receive(OSObject *, IOTimerEventSource *) {
+    const bool woke=__atomic_exchange_n(&wakePending,false,__ATOMIC_ACQ_REL);
     Frame frame{};
     const auto result=readPending(bus,frame,now_usec,[](unsigned ms){ kpi_IOSleep(ms); });
     if (result!=Result::ready) {
@@ -75,6 +80,11 @@ void receive(OSObject *, IOTimerEventSource *) {
         return;
     }
     ++frames;
+    if (pointer.beginWake(frame,woke)) {
+        ++wakes;
+        if (auto *root=kpi_IOService_getPMRootDomain())
+            kpi_IOPMrootDomain_requestUserActive(root,service,"GT911 touch");
+    }
     const auto time=kpi_mach_absolute_time();
     pointer.update(frame,[time](Point p,bool inRange,bool down) {
         // IOHIDEventService uses 16.16 coordinates and type 2 (finger).
@@ -87,7 +97,8 @@ void receive(OSObject *, IOTimerEventSource *) {
 }
 }
 
-void notify() {
+void notify(bool woke) {
+    if (woke) __atomic_store_n(&wakePending,true,__ATOMIC_RELEASE);
     __atomic_fetch_add(&interrupts,1u,__ATOMIC_RELAXED);
     checkPending();
 }

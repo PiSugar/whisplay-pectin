@@ -273,6 +273,7 @@ The BCM2712 GIC-400 signals interrupts to each core directly, and macOS takes th
 macOS stops the other cores with PSCI `CPU_OFF` and then suspends the board with `SYSTEM_SUSPEND`. Trusted Firmware-A has no suspend for the Pi 5, so the [EL2 code](../kernel/shim/el2.c) handles both. It parks the cores, masks every interrupt except the wake sources and idles the last core. Memory, clocks and devices keep their power, so this saves less than sleep on a Mac.
 
 - **Waking.** The power button, a USB keyboard and a USB mouse are wake sources. [USB stays on](apple-usb.md#sleep) for that. The network and scheduled wakes don't wake the Pi yet. A driver registers a wake source with the hypervisor call `0x77770009`. Without one, a sleep ends at once.
+- **Whisplay Plus.** Once the GT911 starts, its INT pin can wake the board through RP1 GPIO bank 0. Other watched edges on that bank share the same wake interrupt. The I²C completion interrupt is separate and only runs after the CPU starts a transfer.
 - **Automatic sleep.** macOS can now also sleep by itself when idle, as set in System Settings > Energy. A Pi that is used over the network has to be kept awake there.
 - **Watchdog.** The [hardware watchdog](uart.md) is off during sleep, because no core runs to refill it. It starts again with the full 15 seconds before macOS continues. A Pi that hangs while asleep doesn't restart by itself.
 

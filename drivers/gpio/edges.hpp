@@ -1,6 +1,7 @@
 #pragma once
 #include "controller.hpp"
 #include "gt911_service.hpp"
+#include "wake_source.hpp"
 
 namespace pectin::header {
 // The interrupt handler cannot take an IOLock. Hold this lock only for
@@ -34,7 +35,10 @@ inline void gpioInterrupt(OSObject *,void *,IOService *,int) {
     }
     b.irq.acknowledge(0);
     kpi_IOSimpleLockUnlock(b.edgeLock);
-    if (touchReady) gt911::notify();
+    // Consume the bank's wake reason even when a different watched pin
+    // woke the board, so a later tap is not mistaken for the wake gesture.
+    const bool woke=b.config.touchHz && power::ended_sleep(rp1::msi::intid(0));
+    if (touchReady) gt911::notify(woke);
 }
 inline void watch(unsigned n, bool enable) {
     auto &b=*board;

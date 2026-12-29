@@ -4,6 +4,7 @@
 #include "edges.hpp"
 #include "rp1.hpp"
 #include "platform.hpp"
+#include "io_sync.hpp"
 
 namespace pectin::dsi {
 namespace {
@@ -112,6 +113,33 @@ struct Link {
 
 Link link;
 bool started=false;
+struct IOWorkLoop;
+struct IOEventSource;
+struct IOTimerEventSource;
+extern "C" {
+IOWorkLoop *kpi_pwrbtn_IOWorkLoop_workLoop();
+IOTimerEventSource *kpi_IOTimerEventSource_create(uint32_t,OSObject *,void (*)(OSObject *,IOTimerEventSource *));
+IOReturn kpi_IOTimerEventSource_setTimeoutUS(IOTimerEventSource *,uint32_t);
+IOReturn kpi_IOWorkLoop_addEventSource(IOWorkLoop *,IOEventSource *);
+}
+IOLock *lightLock;
+IOTimerEventSource *lightTimer;
+Backlight light;
+bool high;
+
+// Only the panel owns GPIO22. A pending timeout always rechecks the
+// current blanking state before driving the pin or scheduling another edge.
+void driveLight(bool first) {
+    const unsigned on=light.highTime();
+    high=on && (first || !high || on==Backlight::period);
+    header::board->bank.set(whisplay::backlight,high);
+    if (on && on<Backlight::period)
+        kpi_IOTimerEventSource_setTimeoutUS(lightTimer,high ? on : Backlight::period-on);
+}
+void pulse(OSObject *,IOTimerEventSource *) {
+    platform::ScopedIoLock guard(lightLock);
+    driveLight(false);
+}
 void interrupt(OSObject *,void *,IOService *,int) {
     auto &dma=link.dma;
     kpi_IOSimpleLockLock(header::board->edgeLock);
@@ -284,6 +312,10 @@ bool desktop(Front &out,void (*frameStart)()) {
     notifyFrame=frameStart;
     start(*b,rp1::base(),false);
     if (!started) return false;
+    lightLock=kpi_IOLockAlloc();
+    auto *loop=lightLock ? kpi_pwrbtn_IOWorkLoop_workLoop() : nullptr;
+    auto *timer=loop ? kpi_IOTimerEventSource_create(0xffu,reinterpret_cast<OSObject *>(b->gpio.node),pulse) : nullptr;
+    if (timer && !kpi_IOWorkLoop_addEventSource(loop,reinterpret_cast<IOEventSource *>(timer))) lightTimer=timer;
     out={image.phys,reinterpret_cast<IOMemoryDescriptor *>(image.desc)};
     return true;
 }
@@ -294,7 +326,28 @@ Stats stats() {
             __atomic_load_n(&errors,__ATOMIC_RELAXED)};
 }
 
-void blank(bool off) { header::board->bank.set(whisplay::backlight,!off); }
+void blank(bool off) {
+    platform::ScopedIoLock guard(lightLock);
+    light.off=off;
+    driveLight(true);
+}
+
+bool setBrightness(uint32_t level) {
+    if (!lightTimer || level>fullBrightness) return false;
+    platform::ScopedIoLock guard(lightLock);
+    if (level!=light.level) {
+        light.level=level;
+        driveLight(true);
+    }
+    if (header::board->whisplayDiagnostics)
+        kpi_IORegistryEntry_setPropU64(header::board->gpio.node,"DSI0BacklightUS",light.highTime(),32);
+    return true;
+}
+
+uint32_t brightness() {
+    platform::ScopedIoLock guard(lightLock);
+    return light.level;
+}
 
 uint32_t flip(uint64_t physical) {
     const uint64_t address=platform::phys_to_rp1_dma(physical);

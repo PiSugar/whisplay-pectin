@@ -72,6 +72,22 @@ left Quartz one mouse-up short on the Pi and turned USB motion into dragging.
 Send button-up at the last position before leaving range. Check that
 `GT911ButtonDown` returns to zero and USB clicks work after a tap and drag.
 
+Display sleep and system sleep follow different paths. During display sleep
+normal touch reports reach WindowServer. During system sleep EL2 masks
+interrupts except registered wake sources. After GT911 identification and
+HID startup, Pectin registers the GPIO bank 0 vector that carries INT.
+Other watched GPIOs share this vector. Only a touch edge and a valid contact
+trigger [requestUserActive](https://github.com/apple-oss-distributions/xnu/blob/main/iokit/IOKit/pwr_mgt/RootDomain.h)
+on the HID work loop, following the power request used by
+[IOHIDSystem](https://github.com/apple-oss-distributions/IOHIDFamily/blob/main/IOHIDSystem/IOHIDSystem.cpp).
+Lift all fingers before tapping again. The waking contact is consumed to
+prevent a click on an unseen target.
+
+To test system wake, confirm an actual sleep entry in `pmset -g log`.
+With diagnostics enabled, check that `GT911Wakes` increases once and
+`GT911ButtonDown` stays zero. A quick tap after `pmset displaysleepnow`
+can light the panel before the system sleeps and does not test EL2.
+
 On a Pi 5 running 26B131, tapping and dragging increased both the GT911
 frame count and the service's `EventCount` in `hidutil dump services -f text`.
 The controller reported 480×640, falling-edge interrupts and a configured
@@ -206,6 +222,35 @@ can therefore have one more armed flip than confirmed flips.
 Compare `PectinDSIFrames`, `PectinDSIUnderflows` and `PectinDSIDMAErrors`
 before and after visible corruption. These count interrupt observations.
 They cannot detect every PHY or panel fault.
+
+### Backlight
+
+On 26B131 the DSI panel retains the external display setting for BGRA
+scanout. Control Center brightness is unavailable in this mode. Reporting
+the panel as internal selected `w40a` on the 8 GB Pi 5. The original Metal
+driver delivered no frames in that mode. Experimental GPU conversion
+restored frame delivery but left login text missing. With the experimental
+render target enabled, only six frames matched 1,110 swap requests and
+the login screen stopped updating. Both experiments were rolled back.
+A successful offline shader compile does not validate the login screen.
+
+The panel framebuffer accepts 16.16 brightness values from zero to one through
+SPLC selectors 66 and 67. Blanking keeps the requested level and forces
+GPIO22 low until the display resumes.
+
+GPIO22 has no direct PWM function on RP1. This test implementation uses
+the 2 ms period of the [Whisplay Plus GPIO PWM overlay](https://github.com/PiSugar/whisplay-plus/blob/b321fca74e035d51e106e407beed4845ead6c4f6/overlay/whisplay-plus.dts#L35-L51).
+It schedules GPIO edges on a dedicated IOKit work loop. Intermediate levels
+can vary with scheduling latency. Full brightness and blanking require no
+periodic timer. Using RP1 PIO would require firmware resource allocation
+and a separate mailbox driver. With diagnostics enabled, `DSI0BacklightUS`
+records the requested on-time at the last brightness write, not a measurement.
+
+On the Pi, build the [backlight probe](../tests/pi/whisplay_backlight.c)
+with `clang tests/pi/whisplay_backlight.c -framework IOKit -framework CoreFoundation -o /tmp/whisplay-backlight`.
+Run `/tmp/whisplay-backlight` as the logged-in user. It requests 30% for
+five seconds and restores the previous level. On 26B131 the framebuffer
+returned 19661 at 30% and 65536 after restoring full brightness.
 
 ## DSI0 scanout test
 

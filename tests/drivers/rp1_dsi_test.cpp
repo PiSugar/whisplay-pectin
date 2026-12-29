@@ -12,6 +12,18 @@ struct Mock {
 };
 
 int main() {
+    Backlight light;
+    assert(!light.highTime());
+    light.off=false;
+    assert(light.highTime()==2000);
+    light.level=fullBrightness/4;
+    assert(light.highTime()==500);
+    light.off=true;
+    assert(!light.highTime());
+    light.off=false;
+    assert(light.highTime()==500);
+    light.level=0;
+    assert(!light.highTime());
     int client, other;
     Picture picture{&client, 4};
     assert(!picture.consume(&other, 4) && !picture.consume(&client, 5));
