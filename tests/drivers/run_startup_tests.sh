@@ -19,4 +19,4 @@ for scenario in normal panel unavailable absent disabled wrong; do
 done
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
     "$@" tests/drivers/rp1_service_test.cpp -o "$work/rp1"
-for order in usb board off; do "$work/rp1" "$order"; done
+for order in usb board off moved short overlap split invalid-bus; do "$work/rp1" "$order"; done

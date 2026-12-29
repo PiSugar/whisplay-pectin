@@ -45,6 +45,16 @@ Newer boards have the D0 revision of the BCM2712. Their firmware can load the sa
 
 The external PCIe link runs at up to Gen 2 by default, as on Raspberry Pi OS. Add `dtparam=pciex1_gen=3` to `config.txt` to allow Gen 3. Raspberry Pi does not certify Gen 3, and some adapters and cables fail to train at that speed. When pectin brings up the link itself, it uses the `max-link-speed` that this setting writes into the firmware device tree. When the firmware leaves the link up at startup, pectin keeps the speed the firmware trained.
 
+For a directly attached NVMe drive on a firmware-trained link, Pectin reads
+the secondary bus number and uses the assigned controller BAR. If the BAR
+is unassigned, Pectin uses the root port’s memory range. When Pectin trains
+the link itself, it programs the board’s PCIe1 windows first. In both cases
+the [address translator](../platform/bcm2712/pcie.hpp) reads the four live
+[BCM2712 outbound windows](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/pci/controller/pcie-brcmstb.c).
+Exactly one window must cover the entire 64 KiB controller mapping.
+Preserving the high bits of a 64-bit BAR prevents distinct PCI addresses
+from aliasing the same CPU address.
+
 An SSD can sit behind a PCIe switch, as on boards with two M.2 slots. macOS then gets one SSD: the one it starts from, or the first one if it starts from another kind of drive.
 
 To charge a rechargeable clock battery, add `dtparam=rtc_bbat_vchg=` with the charging voltage in microvolts to `config.txt`, for example `3000000`. pectin applies it when the clock starts, as Raspberry Pi OS does. Without the setting, or with `0`, the charger stays off. Do not enable it for a battery that is not rechargeable.

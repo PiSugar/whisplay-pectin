@@ -10,11 +10,17 @@ DWC3 controllers through the live BAR, but the fixed USB bridge mapping
 at `0x1c00200000` led to a panic in `AppleUSBXHCIPCI::regRead32`.
 
 Stage 1 now uses the same [RP1 discovery](../platform/bcm2712/rp1_endpoint.hpp)
-as the drivers. It translates BAR1 through PCIe2 WIN0, then publishes the
+as the drivers. It checks all four PCIe2 outbound windows for a unique
+mapping of the entire peripheral BAR1, then publishes the
 upper 2 MiB of that 4 MiB window relative to the Apple arm-io bus.
 This runs even with serial logging off. The header UART uses the same
 base plus 192 KiB. If discovery fails the USB range stays empty and
 the header UART is skipped. The dedicated debug UART is independent.
+
+The interrupt router reads the bus number and maps the 4 KiB MSI-X table
+at BAR0 independently. Firmware can place it in a different PCIe2 window.
+The router checks that BAR1 still maps to the discovered peripheral base
+and rejects a table that overlaps the peripherals or crosses a window boundary.
 
 On the affected board, macOS 26B131 booted with UART0 at
 `0x1f00030000` and the USB window at `0x1f00200000`. Both xHCI
