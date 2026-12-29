@@ -543,6 +543,12 @@ void check_whisplay() {
     assert(speaker && g_units.size() == 2 && !monitor.prepared);
     Unit &mic = *g_units.back();
     assert(mic.device == speaker->device && mic.engine != speaker->engine);
+    const auto *input = g_tables.at(mic.engine);
+    const auto *output = g_tables.at(speaker->engine);
+    assert(input != output);
+    for (auto slot : {kpi::kSlotDtorD0, kpi::kSlotGetMetaClass, kpi::kSlotAudioHiRes})
+        assert(input[slot] && input[slot] == output[slot]);
+    assert(!input[kpi::kSlotAudioClip] && !output[kpi::kSlotAudioConvertInput]);
     assert(mic.pcm == whisplay_audio::input_buffer());
     assert(mic.format == (StreamFormat{48000, 2, 24}) && speaker->format == mic.format);
     play();

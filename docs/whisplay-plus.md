@@ -123,6 +123,12 @@ starts the receive channel and unmutes the ADC. Closing input mutes the
 ADC and clears the receive buffer after DMA stops. macOS controls access
 through Privacy & Security → Microphone.
 
+Both engines clone the original `IOAudioEngine` virtual table, including
+its 16-byte ABI header. The returned pointer starts at the first method.
+Cloning from that pointer again would skip two methods and read past
+the table. Install the shared subclass methods on each copy before the
+input and output callbacks.
+
 To check duplex operation on 26B131, confirm both devices appear in
 `system_profiler SPAudioDataType`. With the board selected for both,
 capture five seconds in memory and play a quiet 650 Hz tone for two

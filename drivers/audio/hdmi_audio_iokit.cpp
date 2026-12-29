@@ -532,8 +532,10 @@ bool init(AudioEngine *engine,IOService *provider) noexcept {
     return ok;
 }
 bool make_table() {
-    table=clone_vtable(g_classes.engine_vtable,kpi::kVtableSlotsIOAudioEngine);
+    // clone_vtable expects the ABI header as well as the method slots.
+    table=clone_vtable(kpi_vtable_IOAudioEngine,kpi::kVtableSlotsIOAudioEngine);
     if (!table) return false;
+    set_engine_methods<g_classes>(table);
     set_vslot(table,kpi::kSlotStop,shutdown);
     set_vslot(table,kpi::kSlotAudioEngineInitHardware,init);
     set_vslot(table,kpi::kSlotAudioCurrentFrame,position);
@@ -560,7 +562,6 @@ bool device_init_hardware(AudioDevice *device, IOService *provider) noexcept {
 bool make() noexcept {
     if (!make_classes<g_classes, Engine>(g_whisplay ? "PectinWhisplayAudio" : "PectinBCM2712HDMIAudio",
                                          g_whisplay ? "PectinWhisplayAudioEngine" : "PectinBCM2712HDMIAudioEngine")) return false;
-    // Clone the common IOAudioFamily methods before installing playback callbacks.
     if (g_whisplay && !mic::make_table()) return false;
     set_vslot(g_classes.device_vtable, kpi::kSlotAudioDeviceInitHardware, device_init_hardware);
     auto *engine = g_classes.engine_vtable;

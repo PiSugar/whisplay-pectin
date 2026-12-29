@@ -18,7 +18,8 @@ struct Object {
     std::map<std::string, std::string> entries;
 };
 int objects;
-bool attached, registered;
+bool attached;
+unsigned allocations, registrations;
 char nub, source; // only their addresses count
 std::map<std::string, std::string> properties;
 supply::Supply current;
@@ -36,7 +37,7 @@ IORegistryEntry *kpi_IOBSDRegistryEntryForDeviceTree(const char *path) {
     return strcmp(path, "/arm-io/usb-c") ? nullptr : reinterpret_cast<IORegistryEntry *>(&nub);
 }
 void *kpi_OSMetaClassBase_metaCast(const void *object, const char *) { return const_cast<void *>(object); }
-IOService *kpi_IOPMPowerSource_powerSource() { return reinterpret_cast<IOService *>(&source); }
+IOService *kpi_IOPMPowerSource_powerSource() { ++allocations; return reinterpret_cast<IOService *>(&source); }
 OSDictionary *kpi_OSDictionary_withCapacity(unsigned) { return object<OSDictionary>({}); }
 bool kpi_OSDictionary_setObject(OSDictionary *d, const char *key, const OSObject *value) {
     reinterpret_cast<Object *>(d)->entries[key] = reinterpret_cast<const Object *>(value)->text;
@@ -72,11 +73,18 @@ bool kpi_IORegistryEntry_setPropBool(void *entry, const char *key, bool value) {
 bool kpi_IOService_attach(IOService *, IOService *provider) {
     return attached = provider == reinterpret_cast<IOService *>(&nub);
 }
-void kpi_IOService_registerService(IOService *, uint32_t) { registered = true; }
+void kpi_IOService_registerService(IOService *service, uint32_t) {
+    assert(service == reinterpret_cast<IOService *>(&source));
+    assert(properties.count("AdapterDetails") == (current.current != 0));
+    ++registrations;
+}
 }
 
-// Each pair of arguments is a tree and the expected properties, "none" if there should be no power source.
+// Each pair of arguments is a tree and the expected properties, "none" if no adapter rating is available.
 int main(int argc, char **argv) {
+    // Each invocation models a board with or without a working PiSugar 3.
+    const bool battery = argc > 1 && !strcmp(argv[1], "--battery");
+    if (battery) { ++argv; --argc; }
     assert(argc > 2 && argc % 2);
     for (int i = 1; i < argc; i += 2) {
         auto *f = fopen(argv[i], "rb");
@@ -86,21 +94,36 @@ int main(int argc, char **argv) {
         fclose(f);
         current = supply::read({bytes.data(), size});
         properties.clear();
-        attached = registered = false;
+        attached = false;
+        allocations = registrations = 0;
+        if (battery) {
+            properties = {{"BatteryInstalled", "yes"}, {"ExternalConnected", "no"},
+                          {"CurrentCapacity", "64"}, {"IsCharging", "no"}};
+            supply::publish_battery(reinterpret_cast<IOService *>(&source));
+        }
         supply::publish();
-        assert(!objects && attached == registered);
-        std::string got = registered ? "" : "none";
-        if (registered) {
-            assert(properties["BatteryInstalled"] == "no" && properties["ExternalConnected"] == "yes");
+        assert(!objects);
+        if (battery) {
+            assert(!allocations && !attached && registrations == 1);
+            assert(properties.at("BatteryInstalled") == "yes" && properties.at("ExternalConnected") == "no");
+            assert(properties.at("CurrentCapacity") == "64" && properties.at("IsCharging") == "no");
+        } else {
+            assert(allocations == registrations && registrations == unsigned(attached));
+            if (attached) assert(properties.at("BatteryInstalled") == "no" && properties.at("ExternalConnected") == "yes");
+        }
+        std::string got = properties.count("AdapterDetails") ? "" : "none";
+        if (got.empty()) {
             for (const auto *key : {"Current", "AdapterVoltage", "Watts", "FamilyCode", "Manufacturer", "Name"})
                 got += (got.empty() ? "" : "|") + (properties.count(key) ? properties[key] : "-");
+            if (!battery) assert(!properties.count("IsCharging"));
             assert(properties.count("Pi5PowerDataObjects") == (current.objects.size != 0));
-            for (const auto *key : {"Description", "IsCharging", "AdapterID"}) assert(!properties.count(key));
+            for (const auto *key : {"Description", "AdapterID"}) assert(!properties.count(key));
         }
         if (got != argv[i + 1]) {
             fprintf(stderr, "%s: got %s, expected %s\n", argv[i], got.c_str(), argv[i + 1]);
             return 1;
         }
     }
-    puts("PASS power supply: only what the supply and the bootloader report");
+    puts(battery ? "PASS PiSugar 3: one battery service with the reported adapter details"
+                 : "PASS power supply: only what the supply and the bootloader report");
 }

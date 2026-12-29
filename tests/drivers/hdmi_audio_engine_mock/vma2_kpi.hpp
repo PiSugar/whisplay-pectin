@@ -42,8 +42,13 @@ inline bool ready() noexcept { return false; }
 
 // The methods of a class. An empty slot stands for the method of IOAudioFamily.
 inline uint64_t mock_vtable[kpi::kVtableSlotsIOAudioEngine];
-inline uint64_t *clone_vtable(const uint64_t *, uint32_t) noexcept {
-    return static_cast<uint64_t *>(std::calloc(kpi::kVtableSlotsIOAudioEngine, sizeof(uint64_t)));
+extern "C" {
+extern const uint64_t kpi_vtable_IOAudioDevice[], kpi_vtable_IOAudioEngine[];
+}
+inline uint64_t *clone_vtable(const uint64_t *base, uint32_t count) noexcept {
+    // A previously returned method pointer no longer includes the ABI header.
+    assert(base == kpi_vtable_IOAudioDevice || base == kpi_vtable_IOAudioEngine);
+    return static_cast<uint64_t *>(std::calloc(count, sizeof(uint64_t)));
 }
 template<class Fn> void set_vslot(uint64_t *table, uint32_t slot, Fn method) noexcept {
     table[slot] = reinterpret_cast<uint64_t>(+method);

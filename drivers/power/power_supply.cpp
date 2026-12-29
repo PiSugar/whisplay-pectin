@@ -12,18 +12,14 @@ void put(OSDictionary *details, const char *key, OSObject *value) noexcept {
     kpi_OSDictionary_setObject(details, key, value);
     kpi_OSObject_release(value);
 }
-} // namespace
 
-// powerd reads AdapterDetails from Apple's IOPMPowerSource. Without a battery it takes nothing else from it, so
-// the energy settings stay those of a desktop Mac.
-void publish() noexcept {
-    const auto &supply = bootdev::power_supply();
-    if (!supply.current) return;
-    auto *entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/usb-c");
-    auto *provider = entry ? static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService")) : nullptr;
-    auto *source = provider ? kpi_IOPMPowerSource_powerSource() : nullptr;
-    auto *details = source ? kpi_OSDictionary_withCapacity(6) : nullptr;
-    if (!details) return;
+// Header discovery precedes root selection. A later failed I2C read does
+// not remove the battery service or turn the machine into a desktop.
+bool battery_registered;
+
+bool describe_adapter(IOService *source, const Supply &supply) noexcept {
+    auto *details = kpi_OSDictionary_withCapacity(6);
+    if (!details) return false;
     // Only what the supply said about itself. macOS leaves out the lines that are missing here.
     put(details, "Current", kpi_OSNumber_withNumber(supply.current, 32));
     if (supply.millivolts) {
@@ -46,6 +42,30 @@ void publish() noexcept {
     };
     raw("Pi5PowerDataObjects", supply.objects.bytes, supply.objects.size);
     raw("Pi5PowerSupplyID", supply.id.bytes, supply.id.size);
+    return true;
+}
+} // namespace
+
+void publish_battery(IOService *source) noexcept {
+    const auto &adapter = bootdev::power_supply();
+    if (adapter.current) describe_adapter(source, adapter);
+    battery_registered = true;
+    kpi_IOService_registerService(source, 0);
+}
+
+void publish() noexcept {
+    // On 26B131 powerd crashes with a second, battery-less power source.
+    if (battery_registered) return;
+    const auto &adapter = bootdev::power_supply();
+    if (!adapter.current) return;
+    auto *entry = kpi_IOBSDRegistryEntryForDeviceTree("/arm-io/usb-c");
+    auto *provider = entry ? static_cast<IOService *>(kpi_OSMetaClassBase_metaCast(entry, "IOService")) : nullptr;
+    auto *source = provider ? kpi_IOPMPowerSource_powerSource() : nullptr;
+    if (!source) return;
+    if (!describe_adapter(source, adapter)) {
+        kpi_OSObject_release(reinterpret_cast<OSObject *>(source));
+        return;
+    }
     kpi_IORegistryEntry_setPropBool(source, "BatteryInstalled", false);
     kpi_IORegistryEntry_setPropBool(source, "ExternalConnected", true);
     if (kpi_IOService_attach(source, provider)) kpi_IOService_registerService(source, 0);

@@ -1,6 +1,7 @@
 // PiSugar 3 exposes battery changes over I2C only. The work loop samples
 // register values, while the RP1 controller handles transfers by interrupt.
 #include "pisugar3.hpp"
+#include "power_supply.hpp"
 #include "../gpio/controller.hpp"
 
 namespace pectin::pisugar3 {
@@ -77,7 +78,7 @@ void start(Reader read) {
             if (kpi_IOService_start(source,parent) &&
                 !kpi_IOTimerEventSource_setTimeoutMS(timer,interval)) {
                 publish(source,s);
-                kpi_IOService_registerService(source,0);
+                supply::publish_battery(source);
                 return;
             }
             (void)kpi_IOWorkLoop_removeEventSource(loop,event);

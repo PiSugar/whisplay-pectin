@@ -57,3 +57,4 @@ CASES
 cp "$firmware" "$work/plain"
 set -- "$@" "$work/plain" none
 "$work/test" "$@"
+"$work/test" --battery "$@"

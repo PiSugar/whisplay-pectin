@@ -430,7 +430,6 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
      "__ZN13IOUSBHostPipe24withDescriptorsAndOwnersEPKN11StandardUSB18EndpointDescriptorEPKNS0_23ConfigurationDescriptorEP22AppleUSBHostControllerP15IOUSBHostDeviceP18IOUSBHostInterfaceht"),
     ("kpi_IOUSBHostPipe_getEndpointDescriptor",
      "__ZN13IOUSBHostPipe21getEndpointDescriptorENS_29tGetEndpointDescriptorOptionsE"),
-    ("kpi_IOPMPowerSource_powerSource", "__ZN15IOPMPowerSource11powerSourceEv"),
     # USB device mode (drivers/usb/device)
     ("kpi_vtable_IOUSBDeviceController", "__ZTV21IOUSBDeviceController"),
     ("kpi_gMetaClass_IOUSBDeviceController", "__ZN21IOUSBDeviceController10gMetaClassE"),

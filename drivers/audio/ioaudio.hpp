@@ -125,6 +125,18 @@ State &state_of(AudioEngine *engine) noexcept {
 
 bool make_classes(Classes &classes, const char *device, const char *engine) noexcept;
 
+// Input and output use separate copies of IOAudioEngine's table but share the subclass.
+template <Classes &classes>
+void set_engine_methods(uint64_t *table) noexcept {
+    set_vslot(table, kpi::kSlotDtorD0, +[](AudioEngine *object) noexcept {
+        kpi_IOAudioEngine_dtor(object);
+        kpi_IOFreeData(object, classes.engine_bytes);
+    });
+    set_vslot(table, kpi::kSlotGetMetaClass,
+              +[](AudioEngine *) noexcept -> const OSMetaClass * { return classes.engine_meta.as_meta(); });
+    set_vslot(table, kpi::kSlotAudioHiRes, +[](AudioEngine *) noexcept { return false; });
+}
+
 // Adds the methods that every class needs. The state starts as zeros.
 template <Classes &classes, typename State>
 bool make_classes(const char *device, const char *engine) noexcept {
@@ -136,13 +148,7 @@ bool make_classes(const char *device, const char *engine) noexcept {
     });
     set_vslot(classes.device_vtable, kpi::kSlotGetMetaClass,
               +[](AudioDevice *) noexcept -> const OSMetaClass * { return classes.device_meta.as_meta(); });
-    set_vslot(classes.engine_vtable, kpi::kSlotDtorD0, +[](AudioEngine *object) noexcept {
-        kpi_IOAudioEngine_dtor(object);
-        kpi_IOFreeData(object, classes.engine_bytes);
-    });
-    set_vslot(classes.engine_vtable, kpi::kSlotGetMetaClass,
-              +[](AudioEngine *) noexcept -> const OSMetaClass * { return classes.engine_meta.as_meta(); });
-    set_vslot(classes.engine_vtable, kpi::kSlotAudioHiRes, +[](AudioEngine *) noexcept { return false; });
+    set_engine_methods<classes>(classes.engine_vtable);
     return true;
 }
 

@@ -34,7 +34,28 @@ source. With a charged battery and work saved, compare external power
 before and after disconnecting the charger for two sampling intervals.
 Reconnect it and repeat while playing audio. Check for DMA errors.
 
+## USB-C adapter and battery
+
+On a Pi 5 with PiSugar 3, registering a second `IOPMPowerSource` with
+`BatteryInstalled=false` for the USB-C adapter crashed `powerd` on 26B131
+and blocked login. The regression first appeared with
+[USB-C supply reporting](https://github.com/Cosmo/pectin/commit/51d6aa4563395018c81d489d795c082ebdb7ba30).
+
+Pectin attaches the bootloader's [adapter rating](usb-c.md) to the
+battery service before registration. This keeps both sets of information
+on one source. The rating describes the Pi's input at boot and cannot
+tell whether the PiSugar charger is connected. Only the MCU updates
+external power, charging and capacity. Without a reported rating the
+battery still works. Without a working battery service the USB-C driver
+continues to publish the standalone adapter when a rating is available.
+
 ## Pi 5 observations
+
+On a 16 GB Pi 5 running 26B131 with Whisplay Plus and HDMI disconnected,
+a cold boot reached the login window and desktop. IORegistry showed one
+PiSugar 3 power source with a 3000 mA adapter rating. The voltage changed
+from 3787 to 3707 mV while charging. The same `powerd` process stayed up
+through login, touch input and six seconds of silent audio playback.
 
 With the charger attached, the MCU reported 51% and 3589 mV before
 reboot. After reboot the source registered under I²C1. Both
