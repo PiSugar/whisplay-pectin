@@ -48,7 +48,7 @@ class Tests(unittest.TestCase):
         (boot / "config.txt").write_bytes((prepare.ROOT / "config/config.txt").read_bytes())
         for name in ("armstub8-2712.bin", "bcm2712-rpi-500.dtb", "bcm2712-rpi-5-b.dtb",
                      "bcm2712d0-rpi-5-b.dtb", "bcm2712-rpi-cm5-cm5io.dtb", "bcm2712-rpi-cm5l-cm5io.dtb",
-                     "overlays/bcm2712d0.dtbo"):
+                     "overlays/bcm2712d0.dtbo", "overlays/dwc2.dtbo"):
             (boot / name).write_bytes(b"fixture")
         return boot
 
@@ -314,7 +314,7 @@ class Tests(unittest.TestCase):
                 roots.add(root)
                 self.assertEqual((work / "boot/config.txt").read_bytes(), config)
                 self.assertEqual((work / "boot/cmdline.txt").read_text(),
-                                 f"console=serial0,115200 quiet root=PARTUUID={str(root).upper()}\n")
+                                 f"console=serial0,115200 quiet root=PARTUUID={str(root).upper()} modules-load=dwc2,g_ether,snd-dummy\n")
                 self.assertTrue((work / "boot/.metadata_never_index").is_file())
             self.assertEqual(len(roots), 2)
             self.assertFalse((runtime / "BOOT/cmdline.txt").exists())
@@ -335,7 +335,8 @@ class Tests(unittest.TestCase):
         boards = ("[board-type=0x17]", "[pi500]", "[cm5]")
         common = ["kernel=kernel_2712.img", "kernel_address=0x80000", "uart_2ndstage=0",
                   "framebuffer_depth=32", "framebuffer_ignore_alpha=1",
-                  "pciex4_reset=0", "dtparam=pciex1", "pciex1_reset=0"]
+                  "pciex4_reset=0", "dtparam=pciex1", "pciex1_reset=0",
+                  "dtoverlay=dwc2,dr_mode=peripheral"]
         for board in boards:
             with self.subTest(board=board):
                 active, settings = True, []
@@ -550,14 +551,15 @@ class Tests(unittest.TestCase):
         cmd_tpl = (prepare.ROOT / "config/cmdline.txt").read_text()
         cfg_tpl = (prepare.ROOT / "config/config.txt").read_text()
 
+        gadget = " modules-load=dwc2,g_ether,snd-dummy"
         cases = [
-            ("logo", "brief", f"console=serial0,115200 quiet root=PARTUUID={uid}\n"),
-            ("logo", "verbose", f"console=serial0,115200 root=PARTUUID={uid}\n"),
-            ("logo", "firmware", f"console=serial0,115200 quiet root=PARTUUID={uid}\n"),
-            ("logo", "off", f"root=PARTUUID={uid}\n"),
-            ("verbose", "brief", f"console=serial0,115200 quiet -v root=PARTUUID={uid}\n"),
-            ("verbose", "firmware", f"console=serial0,115200 quiet -v root=PARTUUID={uid}\n"),
-            ("verbose", "off", f"-v root=PARTUUID={uid}\n"),
+            ("logo", "brief", f"console=serial0,115200 quiet root=PARTUUID={uid}{gadget}\n"),
+            ("logo", "verbose", f"console=serial0,115200 root=PARTUUID={uid}{gadget}\n"),
+            ("logo", "firmware", f"console=serial0,115200 quiet root=PARTUUID={uid}{gadget}\n"),
+            ("logo", "off", f"root=PARTUUID={uid}{gadget}\n"),
+            ("verbose", "brief", f"console=serial0,115200 quiet -v root=PARTUUID={uid}{gadget}\n"),
+            ("verbose", "firmware", f"console=serial0,115200 quiet -v root=PARTUUID={uid}{gadget}\n"),
+            ("verbose", "off", f"-v root=PARTUUID={uid}{gadget}\n"),
         ]
         for hdmi, uart, expected in cases:
             with self.subTest(hdmi=hdmi, uart=uart):

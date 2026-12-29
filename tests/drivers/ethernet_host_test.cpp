@@ -2,6 +2,7 @@
 #include "queue_memory.hpp"
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 
 using namespace pectin::eth::gem;
 
@@ -35,6 +36,12 @@ static void rings() {
     assert(fences == 2 && next == 1);
     assert(R::transmit(ring, 511, fragments, 1, [] {}) == 0);
     assert(ring[511].status == 0x40008064);
+    for (unsigned head = 0; head < 512; head++) {
+        constexpr uint32_t base = 0xf0040000;
+        assert(!R::stopped_early(base + head * 16, base, head));
+        assert(R::stopped_early(base + ((head + 511) % 512) * 16, base, head));
+    }
+    assert(!R::stopped_early(0xf0042000, 0xf0040000, 0));   // just past the last slot
     assert(Received{0xc040}.complete() && Received{0xc040}.bytes() == 64);
     assert(!Received{0x8040}.complete() && !Received{0x4040}.complete());
 }
@@ -69,20 +76,32 @@ static void link() {
     phy = {};
     phy.stuck = 1;
     assert(access(phy, delay, Operation::write, 1, 1) < 0 && phy.writes == 1 && phy.delays == 10001);
-    const Mode previous{100, false};
-    assert(negotiated(-1, previous).mbps == 100 && !negotiated(0xffff, previous).full);
-    assert(negotiated(2 << 8, previous).mbps == 10 && negotiated(2 << 8, previous).full);
-    assert(negotiated(3 << 8, previous).mbps == 100 && !negotiated(3 << 8, previous).full);
-    assert(negotiated(7 << 8, previous).mbps == 1000 && negotiated(7 << 8, previous).full);
-    assert(configuration({1000, true}, false) == 0x01d6a542);
-    assert(configuration({100, false}, true) == 0x01d6a151);
+    const Mode previous{100, true, true};
+    const auto kept = [](Mode mode) { return mode.mbps == 100 && mode.full && mode.flow; };
+    assert(kept(negotiated(-1, -1, true, previous)) && kept(negotiated(0xffff, 0xffff, true, previous)));
+    constexpr struct { unsigned mbps; bool full; } modes[] = {
+        {1000, true}, {10, false}, {10, true}, {100, false}, {1000, true}, {100, true}, {1000, false}, {1000, true}
+    };
+    for (unsigned code = 0; code < 8; ++code) {
+        // Both sides have to offer pause frames, and only a full-duplex link has them.
+        for (int partner : {0x01e1, 0x05e1, 0x09e1, 0x0de1}) {
+            const auto mode = negotiated(code << 8, partner, true, previous);
+            assert(mode.mbps == modes[code].mbps && mode.full == modes[code].full);
+            assert(mode.flow == (mode.full && partner != 0x01e1));
+            assert(!negotiated(code << 8, partner, false, previous).flow);
+        }
+    }
+    assert(configuration({1000, true, true}, false) == 0x01d6a542);
+    assert(configuration({1000, true, false}, false) == 0x01d68542);
+    assert(configuration({100, false, false}, true) == 0x01d68151);
+    assert(configuration({1000, true, true}, false, true) == 0x01d6a44a);   // jumbo frames
 }
 
 struct Sink {
     unsigned reads = 0, delivered = 0, dropped = 0, errors = 0;
     void acquire() { ++reads; }
-    bool deliver(unsigned slot, unsigned length, Checksum status) {
-        assert(length >= 14 && length <= 2046);
+    bool deliver(unsigned slot, unsigned count, unsigned length, Checksum status) {
+        assert(length >= 14 && length <= 2046 && count == 1);
         if (slot == 2) return false;
         assert(slot == 6 || slot == 1);
         assert(status.flags == (slot == 6 ? 0x300u : 0xf00u));
@@ -90,7 +109,8 @@ struct Sink {
         ++delivered;
         return true;
     }
-    void recycle(unsigned, bool complete) {
+    void recycle(unsigned, unsigned count, bool complete) {
+        assert(count == 1);
         if (complete) ++dropped;
         else ++errors;
     }
@@ -110,10 +130,59 @@ static void receive_packets() {
     slots[1].status = 0xc000 | 2046 | (2 << 22);
     Sink sink;
     unsigned cursor = 5;
-    assert(drain<8>(slots, cursor, 2, 2046, sink) == 2 && cursor == 7);
-    assert(drain<8>(slots, cursor, 8, 2046, sink) == 4 && cursor == 3);
-    assert(sink.reads == 8 && sink.delivered == 2 && sink.dropped == 3 && sink.errors == 1);
+    assert(drain<8>(slots, cursor, 2, 2048, 2, sink) == 2 && cursor == 7);
+    assert(drain<8>(slots, cursor, 8, 2048, 2, sink) == 4 && cursor == 3);
+    assert(sink.reads == 9 && sink.delivered == 2 && sink.dropped == 3 && sink.errors == 1);
     static_assert(checksum(0).flags == 0 && checksum(3 << 22).sum == 65535);
+}
+
+struct Frames {
+    struct Call { bool taken; unsigned slot, count, length; } calls[8];
+    unsigned count = 0;
+    void acquire() {}
+    bool deliver(unsigned slot, unsigned slots, unsigned length, Checksum) {
+        calls[count++] = {true, slot, slots, length};
+        return true;
+    }
+    void recycle(unsigned slot, unsigned slots, bool complete) { calls[count++] = {false, slot, slots, complete}; }
+    bool is(unsigned i, bool taken, unsigned slot, unsigned slots, unsigned length) const {
+        return i < count && calls[i].taken == taken && calls[i].slot == slot && calls[i].count == slots &&
+               calls[i].length == length;
+    }
+};
+
+static void jumbo_packets() {
+    constexpr uint32_t first = 0x4000, last = 0x8000;
+    Descriptor slots[8]{};
+    const auto fill = [&](unsigned slot, uint32_t status) { slots[slot].low = rx_owned; slots[slot].status = status; };
+    unsigned cursor = 6;
+    Frames frames;
+    // A 9018-byte frame across the end of the ring, delivered only once its last buffer is there
+    fill(6, first), fill(7, 0), fill(0, 0), fill(1, 0);
+    assert(!ready<8>(slots, cursor, [] {}).slots);
+    assert(!drain<8>(slots, cursor, 8, 2048, 2, frames) && cursor == 6 && !frames.count);
+    fill(2, last | 9018);
+    assert(ready<8>(slots, cursor, [] {}).slots == 5);
+    assert(drain<8>(slots, cursor, 1, 2048, 2, frames) == 5 && cursor == 3 && frames.is(0, true, 6, 5, 9018));
+
+    // 2046 bytes fit behind the offset of the first buffer, one more needs a second
+    for (auto &slot : slots) slot.low = 0;
+    fill(3, first | last | 2046), fill(4, first), fill(5, last | 2047);
+    fill(6, first), fill(7, 0), fill(0, first | last | 60);   // the frame at 6 was given up
+    fill(1, last | 100);                                      // and this one never started
+    frames = {};
+    assert(drain<8>(slots, cursor, 8, 2048, 2, frames) == 7 && cursor == 2 && frames.count == 5);
+    assert(frames.is(0, true, 3, 1, 2046) && frames.is(1, true, 4, 2, 2047) && frames.is(2, false, 6, 2, false));
+    assert(frames.is(3, true, 0, 1, 60) && frames.is(4, false, 1, 1, false));
+
+    // A length that does not match its buffers, and a full ring without an end
+    for (auto &slot : slots) slot.low = 0;
+    fill(2, first), fill(3, last | 1500);
+    frames = {};
+    assert(drain<8>(slots, cursor, 8, 2048, 2, frames) == 2 && frames.is(0, false, 2, 2, true));
+    for (unsigned i = 0; i < 8; ++i) fill(i, i == 4 ? first : 0);
+    frames = {};
+    assert(drain<8>(slots, cursor, 8, 2048, 2, frames) == 8 && cursor == 4 && frames.is(0, false, 4, 8, false));
 }
 
 struct Part {
@@ -222,8 +291,9 @@ static void queues() {
 int main() {
     queues();
     receive_packets();
+    jumbo_packets();
     send();
     rings();
     link();
-    puts("PASS GEM queue configuration, packet delivery, fragment publication, RX and TX wrap, link modes and MDIO timeouts");
+    puts("PASS GEM queue configuration, packet and jumbo frame delivery, fragment publication, RX and TX wrap, link modes and MDIO timeouts");
 }

@@ -31,7 +31,7 @@ Board discovery requires `pectin_pi5=1` in the `arguments` field of `reference.j
 
 ### Device trees
 
-Every build uses all five device trees and the overlay. For a manual build, place them in `firmware/` under `PECTIN_INPUTS`, with the overlay in `firmware/overlays/`.
+Every build uses all five device trees and both overlays. For a manual build, place them in `firmware/` under `PECTIN_INPUTS`, with the overlays in `firmware/overlays/`.
 
 - `bcm2712-rpi-5-b.dtb`
 - `bcm2712d0-rpi-5-b.dtb`
@@ -39,18 +39,41 @@ Every build uses all five device trees and the overlay. For a manual build, plac
 - `bcm2712-rpi-cm5-cm5io.dtb`
 - `bcm2712-rpi-cm5l-cm5io.dtb`
 - [`overlays/bcm2712d0.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/bcm2712d0.dtbo)
+- [`overlays/dwc2.dtbo`](https://github.com/raspberrypi/firmware/blob/65b6a5a78b5b8e9e9f1832ade0bb8749bca72c98/boot/overlays/dwc2.dtbo) for the [USB-C port](usb-c.md)
 
-Newer boards have the D0 revision of the BCM2712. Their firmware can load the same tree as on older boards, such as `bcm2712-rpi-5-b.dtb`, and then [applies the overlay](https://github.com/raspberrypi/rpi-eeprom/blob/master/firmware-2712/release-notes.md) from `BOOT/overlays/`. It corrects what differs on D0: the DMA requests of HDMI audio and SPI10, the pin controllers and the UART10 interrupt. Without the file, macOS gets the values of the older chip.
+Newer boards have the D0 revision of the BCM2712. Their firmware can load the same tree as on older boards, such as `bcm2712-rpi-5-b.dtb`, and then [applies `bcm2712d0.dtbo`](https://github.com/raspberrypi/rpi-eeprom/blob/master/firmware-2712/release-notes.md) from `BOOT/overlays/`. It corrects what differs on D0: the DMA requests of HDMI audio and SPI10, the pin controllers and the UART10 interrupt. Without the file, macOS gets the values of the older chip.
 
 The external PCIe link runs at up to Gen 2 by default, as on Raspberry Pi OS. Add `dtparam=pciex1_gen=3` to `config.txt` to allow Gen 3. Raspberry Pi does not certify Gen 3, and some adapters and cables fail to train at that speed. When pectin brings up the link itself, it uses the `max-link-speed` that this setting writes into the firmware device tree. When the firmware leaves the link up at startup, pectin keeps the speed the firmware trained.
 
+An SSD can sit behind a PCIe switch, as on boards with two M.2 slots. macOS then gets one SSD: the one it starts from, or the first one if it starts from another kind of drive.
+
 To charge a rechargeable clock battery, add `dtparam=rtc_bbat_vchg=` with the charging voltage in microvolts to `config.txt`, for example `3000000`. pectin applies it when the clock starts, as Raspberry Pi OS does. Without the setting, or with `0`, the charger stays off. Do not enable it for a battery that is not rechargeable.
 
-macOS reads the time as a clock that never goes back plus an offset. A Mac keeps the offset next to that clock, where both survive a restart. The clock chip of the Raspberry Pi has no place for it, so Pectin keeps it in the register for the alarm time and leaves the alarm off. The register lasts as long as the time does: both are lost without power, unless a clock battery is connected. Without the offset, a start after a power loss would be followed by one that is years ahead. NVRAM and the startup drive are not options, because neither can be read yet when the clock starts.
+The hardware watchdog starts once macOS has found the startup disk. To start it earlier, set [`kernel_watchdog_timeout`](https://www.raspberrypi.com/documentation/computers/config_txt.html#kernel_watchdog_timeout) or `dtparam=watchdog=on` in `config.txt`.
 
-Raspberry Pi OS uses the same register to turn the board on at a set time, for example with `rtcwake`. Pectin never changes the register while such an alarm is on, and does not take an old alarm time for its own value. Setting an alarm in Raspberry Pi OS replaces the offset. If the time had been lost before, the next start of macOS can then show a wrong date until it gets the time from the network.
+macOS reads the time as a clock that never goes back plus an offset. A Mac keeps the offset next to that clock, where both survive a restart. The clock chip of the Raspberry Pi has no place for it, so Pectin keeps it in the register for the alarm time and leaves the alarm off. The register lasts as long as the time does: both are lost without power, unless a clock battery is connected. Without the offset, a start after a power loss would be followed by one that is years ahead. The startup drive can’t be read yet when the clock starts, so it only holds the offset while a scheduled start needs the register.
+
+To turn the board on at a set time, use `pmset` as on a Mac, for example `sudo pmset schedule poweron "12/31/2026 08:00:00"` or `sudo pmset repeat poweron MTWRF 08:00:00`, and shut down. The board has to stay connected to power. Raspberry Pi 5 also needs [`POWER_OFF_ON_HALT=1`](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#POWER_OFF_ON_HALT) in its EEPROM, which is the default on Compute Module 5, Raspberry Pi 500 and 500+ and which you change [like the memory setting](memory.md).
+
+Raspberry Pi OS uses the same register to turn the board on at a set time, for example with `rtcwake`. Pectin leaves the register alone while such an alarm is on, unless a start is scheduled in macOS, and does not take an old alarm time for its own value. Setting an alarm in Raspberry Pi OS replaces the offset. If the time had been lost before, the next start of macOS can then show a wrong date until it gets the time from the network.
 
 The green ACT LED follows `dtparam=act_led_trigger=` as on Raspberry Pi OS: `mmc0` (the default) lights it while the microSD card is in use, and `heartbeat`, `timer`, `default-on` and `none` work too. `dtparam=act_led_activelow=` is honoured. For any other trigger the LED stays in its `default-state`.
+
+### microSD command queueing
+
+Some A2 microSD cards can work on up to 31 reads and one write at once. `dtparam=sd_cqe` in `config.txt` chooses the cards, with the same values as on Raspberry Pi OS:
+
+| Line in `config.txt` | Cards that queue |
+| --- | --- |
+| `dtparam=sd_cqe=0` | None |
+| `dtparam=sd_cqe=1` (default) | Raspberry Pi’s own A2 cards, made by Longsys from revision 1.0 or by Transcend from revision 2.0 (April 2026). Older ones made by Transcend need `2`. |
+| `dtparam=sd_cqe=2` | All A2 cards that aren’t known to be faulty |
+
+To speed up microSD cards marked “A2” from any maker, uncomment `dtparam=sd_cqe=2` in `config.txt`. This may be unstable with some cards.
+
+After a queue error, Pectin repeats the unfinished requests one by one and doesn’t queue again until the next restart, so that a failing card stays usable. Raspberry Pi OS turns queueing back on.
+
+Queueing cards also use their write cache. **Without power, writes from the last moments can be lost.** Pectin empties the cache when macOS asks for data to be saved, and before an eject, a shutdown or a restart. If the card can’t confirm that finished writes are saved, the disk goes offline. macOS stops if it was the startup disk.
 
 ### Settings in the startup EEPROM
 
@@ -167,6 +190,16 @@ loader messages remain on UART. On hardware, check for text before and after
 the HDMI mode change, then verify the login screen and desktop. Repeat
 without `-v` to check the normal progress screen.
 
+### Sound without a monitor
+
+An HDMI output appears when a monitor that takes sound is connected, and disappears when it is unplugged. Both ports work, one at a time: with two monitors, the sound stays with the one that has it and moves to the other when that one is unplugged. For apps that need an output at all times, `snd-dummy` in `BOOT/cmdline.txt` adds one named Dummy, which plays nothing. macOS prefers a monitor over it.
+
+As on Raspberry Pi OS, `snd-dummy` is a module in the `modules-load` list. New installations have it on, and removing it turns Dummy off. On an existing drive, add it to the list:
+
+```text
+modules-load=dwc2,g_ether,snd-dummy
+```
+
 ### Checking the boot display
 
 When upgrading an existing BOOT partition, keep `framebuffer_depth=32` and `framebuffer_ignore_alpha=1` from [config.txt](../config/config.txt). These [firmware settings](https://www.raspberrypi.com/documentation/computers/legacy_config_txt.html#framebuffer_depth) double the framebuffer size compared with 16-bit pixels. On a Pi 500+ at 1920×1080, the [mailbox](https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface) reported 32-bit pixels with only 3840 bytes per row. Stage 1 and the driver check the pitch and allocation before writing.
@@ -217,8 +250,21 @@ Update the kernel and `PectinMetal.bundle` together, as for every build. The old
 
 The BCM2712 GIC-400 signals interrupts to each core directly, and macOS takes them without help from the [EL2 code](../kernel/shim/el2.c). EL2 only configures the interrupt controller and routes peripheral interrupts when a driver registers one.
 
-- **No relay.** Earlier builds trapped idle cores in EL2 and passed interrupts on from there, because every core stopped receiving them about 1.4 seconds into startup. The cause was the `iosurface-mapper` in Apple's virtual machine device tree. Its registers fall on unrelated BCM2712 hardware, and its driver wrote there. The [image builder](../kernel/pack.py) detaches that node. Native delivery then [passed on the reference Pi 5](status.md#interrupts-under-load), so the relay was removed. A board that loses interrupts has no fallback.
+- **No relay.** Earlier builds trapped idle cores in EL2 and passed interrupts on from there, because every core stopped receiving them about 1.4 seconds into startup. The cause was the `iosurface-mapper` in Apple's virtual machine device tree. Its registers fall on unrelated BCM2712 hardware, and its driver wrote there. The [image builder](../kernel/pack.py) detaches that node. Without the relay, the Pi 5 and Pi 500+ stayed up with all four cores and the disk busy. The CM5 is untested. A board that loses interrupts has no fallback.
 - **Peripheral interrupts go to every running core.** The first core to respond takes each one, so the others can wake for nothing. Sending them all to one core avoids that, but the one Pi 5 startup tried that way hung while resetting the USB startup disk. The USB devices were also connected differently, so the cause is not isolated.
+
+### NVMe
+
+- **Requests don't wait for each other.** Reads and writes return at once, as in Apple's driver, so one program can keep several requests at the drive. It holds up to 32 commands, at most 8 of them from one request, so a large copy leaves room for others.
+- **A drive that hangs is reset.** If a command takes 25 seconds, the driver stops the drive and sends all unfinished commands once more. macOS waits as long for an external NVMe drive on a Mac, then removes it. Pectin keeps it, because macOS may be running from it. The driver has to stop the drive before macOS reuses the memory: a Mac's IOMMU blocks late transfers, but nothing on the Pi does. If the reset fails, the drive goes offline. So far only a simulated drive has hung, not a real one.
+
+### Sleep
+
+macOS stops the other cores with PSCI `CPU_OFF` and then suspends the board with `SYSTEM_SUSPEND`. Trusted Firmware-A has no suspend for the Pi 5, so the [EL2 code](../kernel/shim/el2.c) handles both. It parks the cores, masks every interrupt except the wake sources and idles the last core. Memory, clocks and devices keep their power, so this saves less than sleep on a Mac.
+
+- **Waking.** The power button, a USB keyboard and a USB mouse are wake sources. [USB stays on](apple-usb.md#sleep) for that. The network and scheduled wakes don't wake the Pi yet. A driver registers a wake source with the hypervisor call `0x77770009`. Without one, a sleep ends at once.
+- **Automatic sleep.** macOS can now also sleep by itself when idle, as set in System Settings > Energy. A Pi that is used over the network has to be kept awake there.
+- **Watchdog.** The [hardware watchdog](uart.md) is off during sleep, because no core runs to refill it. It starts again with the full 15 seconds before macOS continues. A Pi that hangs while asleep doesn't restart by itself.
 
 ### Add-on drivers
 
@@ -238,7 +284,7 @@ Loading a driver from a separate file on BOOT was the alternative. It needs memo
 
 | Symptom | Check |
 | --- | --- |
-| Missing device tree | Check that `PECTIN_INPUTS/firmware/` contains [all device trees and the overlay](#device-trees). |
+| Missing device tree | Check that `PECTIN_INPUTS/firmware/` contains [all device trees and overlays](#device-trees). |
 | Kernel or archive rejected | Confirm the macOS build and original archive versions. The build checks their identities before proceeding. |
 | Signature or plug-in mismatch | Use the kernel and signed plug-in from the same build. Rebuild the pair if either component changed. |
 | Unexpected hardware name | `VirtualMac2,1` is the macOS model identifier. System Information also shows the Raspberry Pi product name. A model change can reset the [computer name](https://support.apple.com/guide/mac-help/mchlp2322/mac) and network preferences. |

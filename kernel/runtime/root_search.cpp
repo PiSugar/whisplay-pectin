@@ -6,6 +6,7 @@
 #include "boot_device.hpp"
 #include "cam_rp1_csi.hpp"
 #include "display_bcm2712.hpp"
+#include "dummy_audio.hpp"
 #include "eth_rp1_macb.hpp"
 #include "fan_rp1.hpp"
 #include "header.hpp"
@@ -16,15 +17,19 @@
 #include "v3d_service.hpp"
 #include "nvme_bcm2712.hpp"
 #include "nvstore_ean.hpp"
+#include "panic_log.hpp"
+#include "power_supply.hpp"
 #include "pwrbtn_bcm2712.hpp"
 #include "act_led.hpp"
 #include "rtc_bcm2712.hpp"
 #include "sdhci_bcm2712.hpp"
 #include "smc_pi5.hpp"
 #include "sysinfo_pi5.hpp"
+#include "usb_device.hpp"
 #include "v3d71_hw.hpp"
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
+#include "watchdog.hpp"
 #include "wifi_cyw43455.hpp"
 
 // Volatile: an installer fills the slot in the finished image.
@@ -99,6 +104,7 @@ void unblock_matching() {
 void discover_board() {
     klog("[pectin:platform] initializing board and storage\n");
     mbox::init();
+    watchdog::take_over(bootdev::watchdog_open_timeout());
     sysinfo::publish();
     nvstore::init();
     // Before the SD driver, which shares the LED's GPIO bank.
@@ -144,16 +150,24 @@ void report_media(const char *name, bool selected) {
 
 void finish_search(bool selected) {
     if (selected) {
+        rtc::resume_start();
         pwrbtn::start();
         smc::start();
+        // Not earlier, unless config.txt asks for it: a freeze during startup would restart the Pi
+        // forever instead of showing where it stopped.
+        watchdog::start();
     }
 
     // Release deferred SD devices once startup disk numbering is settled.
     sdhci::root_device_resolved();
     if (!selected) return;
 
+    panic_log::publish();
+    dummy_audio::register_device();
     hdmi_audio::register_device();
     cam::init();
+    usb::port::start();
+    supply::publish();
 }
 
 } // namespace

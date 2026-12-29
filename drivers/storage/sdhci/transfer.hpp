@@ -16,7 +16,8 @@ struct Segment {
     uint32_t bytes;
 };
 
-inline unsigned describe(Descriptor *table, unsigned capacity, const Segment *segments,
+template<class Entry>
+unsigned describe(Entry *table, unsigned capacity, const Segment *segments,
                          unsigned count, uint32_t bytes) noexcept {
     constexpr uint32_t valid_transfer = 0x21, end = 2, limit = 65536;
     unsigned emitted = 0;

@@ -361,7 +361,8 @@ struct mfcs_pipeline {
    uint32_t buf_used_mask, buf_write_mask;   /* buffers the code touches / writes (declared ones may be neither) */
    uint32_t tex_read_mask, tex_write_mask, tex_query_mask, smp_mask;
    uint32_t exact_tex_mask;   /* mfcs_pipeline_set_exact_sampling */
-   struct variant *variants;
+   pthread_mutex_t compile_lock;   /* looking up and compiling variants; never held with g_lock */
+   struct variant *variants;       /* stay until the pipeline goes */
    uint32_t nvariants;
 };
 
@@ -555,12 +556,12 @@ pipeline_create(const void *bitcode, size_t size, const char *name, const struct
    }
    struct mf_air_varyings vary;
    memset(&vary, 0, sizeof(vary));
-   pthread_mutex_lock(&g_lock);
+   pthread_mutex_lock(&g_front_lock);
    const uint64_t translate_start = mf_perf_now_ns();
    p->tmpl = mf_air_to_nir_linked(&g_dev, bitcode, size, name, constants, (const struct mf_air_linked_function *)linked,
                                   linked_count, opencl, &vary, &p->info, err, err_size);
    mf_perf_record_setup(mf_perf_now_ns() - translate_start, 0);
-   pthread_mutex_unlock(&g_lock);
+   pthread_mutex_unlock(&g_front_lock);
    if (!p->tmpl) {
       free(p);
       return NULL;
@@ -572,6 +573,7 @@ pipeline_create(const void *bitcode, size_t size, const char *name, const struct
       return NULL;
    }
    snprintf(p->name, sizeof(p->name), "%s", name);
+   pthread_mutex_init(&p->compile_lock, NULL);
    scan_template(p);
    if (p->bar_in_loop && g_log && getenv("MFCS_LOG_NIR"))
       nir_print_shader(p->tmpl, g_log);
@@ -640,6 +642,7 @@ mfcs_pipeline_destroy(struct mfcs_pipeline *p)
       free(v);
    }
    pthread_mutex_unlock(&g_lock);
+   pthread_mutex_destroy(&p->compile_lock);
    ralloc_free(p->tmpl);
    free(p);
 }
@@ -4355,6 +4358,7 @@ lower_partial_group(nir_builder *b, nir_intrinsic_instr *in, void *data)
 }
 
 #define CS_SLICE_US 20000.0f
+/* p->compile_lock held */
 static struct variant *
 get_variant(struct mfcs_pipeline *p, const struct variant_key *key, char *err, size_t err_size)
 {
@@ -4887,6 +4891,20 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
    for (unsigned i = 0; i < p->info.inline_sampler_count && i < MF_AIR_MAX_INLINE_SAMPLERS; i++)
       decode_inline_sampler(p->info.inline_sampler_bits[i], &key.smp[MFCS_MAX_SAMPLERS + i]);
 
+   uint32_t wg[3];
+   for (unsigned i = 0; i < 3; i++)
+      wg[i] = tgs[i] * (key.coarsened ? 1 : tpg[i] / key.local[i]);
+   struct cs_box box[8];
+   /* Compiling can take seconds. Other threads draw and dispatch meanwhile. */
+   pthread_mutex_lock(&p->compile_lock);
+   const unsigned nboxes = cs_boxes(p, &key, wg, grid, box, err, err_size);
+   pthread_mutex_unlock(&p->compile_lock);
+   if (!nboxes) {
+      if (!err[0])
+         snprintf(err, err_size, "%s: out of memory", p->name);
+      return 0;
+   }
+
    pthread_mutex_lock(&g_lock);
    // Check before pre-syncing inputs, copying textures or updating scratch.
    // Shared reads can queue without a CPU wait. The kernel still restricts
@@ -4903,17 +4921,6 @@ mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const u
          rp_wait_access_locked(t->handle, t->va, t->owned_bo &&
                                (p->tex_read_mask & ~p->tex_write_mask & (1u << i)));
       }
-   }
-   uint32_t wg[3];
-   for (unsigned i = 0; i < 3; i++)
-      wg[i] = tgs[i] * (key.coarsened ? 1 : tpg[i] / key.local[i]);
-   struct cs_box box[8];
-   const unsigned nboxes = cs_boxes(p, &key, wg, grid, box, err, err_size);
-   if (!nboxes) {
-      pthread_mutex_unlock(&g_lock);
-      if (!err[0])
-         snprintf(err, err_size, "%s: out of memory", p->name);
-      return 0;
    }
    struct variant *v = box[0].v;   /* (every box has the same texture units) */
 

@@ -1,7 +1,7 @@
 #pragma once
 #include "vma2_kpi.hpp"
 
-namespace pectin::v3d_svc {
+namespace pectin {
 
 // Classes and their method tables live for the duration of this boot.
 // Clients are ephemeral. Their owning reference passes to IOKit only after start.
@@ -65,4 +65,4 @@ struct Publication {
     }
 };
 
-} // namespace pectin::v3d_svc
+} // namespace pectin

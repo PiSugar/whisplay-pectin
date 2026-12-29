@@ -1,0 +1,32 @@
+Count the value of attribute 0 that vertex_id and instance_id need in Mesa 26.3.2.
+
+V3D has to read attribute 0 when a shader reads one of the ids (GFXH-1602).
+Mesa counted that value for the coordinate shader only, since GL never lists
+an attribute that the vertex shader does not read. Metal does. The value also
+takes up room in the VPM.
+
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -3077,8 +3077,7 @@
+                        * the driver is expected to program attribute 0 to have a
+                        * size of 1, so here we need to add that.
+                        */
+-                      if (i == 0 && c->vs_key->is_coord &&
+-                          c->vattr_sizes[i] == 0 && index > 0) {
++                      if (i == 0 && c->vattr_sizes[i] == 0 && index > 0) {
+                          index++;
+                       } else {
+                          index += c->vattr_sizes[i];
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -891,6 +891,10 @@
+                               BITSET_TEST(c->s->info.system_values_read,
+                                           SYSTEM_VALUE_INSTANCE_INDEX);
+
++        /* GFXH-1602, see ntq_emit_load_input() */
++        if (!prog_data->vattr_sizes[0] &&
++            (prog_data->uses_vid || prog_data->uses_biid || prog_data->uses_iid))
++                prog_data->vpm_input_size++;
+         if (prog_data->uses_vid)
+                 prog_data->vpm_input_size++;
+         if (prog_data->uses_biid)

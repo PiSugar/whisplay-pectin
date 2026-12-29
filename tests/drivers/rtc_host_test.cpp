@@ -301,7 +301,7 @@ void test_write_limiter() {
 
 struct TestFirmware {
     static inline uint32_t registers[8]{};
-    static inline unsigned reads{}, writes{}, missing{};
+    static inline unsigned reads{}, writes{}, missing{}, refused{};
     static inline bool fail{};
     static bool get(unsigned reg, uint32_t &out) {
         assert(reg < 8);
@@ -311,10 +311,11 @@ struct TestFirmware {
         return true;
     }
     static bool set(unsigned reg, uint32_t value) {
-        assert(reg == kRegTime || reg == kRegAlarm || reg == kRegBbatChgVolts);
+        assert(reg <= kRegBbatChgVolts);
         ++writes;
-        if (fail) return false;
-        registers[reg] = value;
+        if (fail || (refused & (1u << reg))) return false;
+        if (reg == kRegAlarmEnable && value) assert(!registers[kRegAlarmPending]);
+        registers[reg] = reg == kRegAlarmPending ? 0 : value; // writing one clears it
         return true;
     }
 };
@@ -386,6 +387,31 @@ struct Session {
         clock.save_start(offset);
     }
 };
+
+// XNU learns how long the board slept from what this clock gained on
+// mach_absolute_time since the last wake (clock_wakeup_calendar_legacy).
+void test_sleep() {
+    constexpr uint64_t hz = 54000000, start = 7 * hz + 12345;
+    const Monotonic clock{500000000, start};
+    uint64_t ticks = start, slept = 0, last = 0;
+    const auto run = [&](uint64_t ms) { ticks += ms * hz / 1000; };
+    const auto gain = [&] { return clock.usecs(ticks, hz) - (ticks - slept) * 1000000 / hz; };
+    assert(clock.usecs(ticks, hz) == 500000000);
+    last = gain();
+    constexpr uint64_t sleeps[] = {30800, 0, 60000, 8 * 3600000};
+    for (const uint64_t ms : sleeps) {
+        run(1500);
+        ticks += ms * hz / 1000;
+        slept += ms * hz / 1000;
+        run(20);
+        const uint64_t asleep = gain() - last;
+        assert(asleep + 2 >= ms * 1000 && asleep <= ms * 1000 + 2);
+        last = gain();
+    }
+    // Microseconds stay exact after years, where ticks times a million would overflow.
+    assert((Monotonic{0, 0}.usecs(hz * 400000000 + 27, hz)) == 400000000000000);
+    assert((Monotonic{0, 0}.usecs(hz * 400000000 + 54, hz)) == 400000000000001);
+}
 
 // timed adds its own offset to the monotonic clock, so between two starts the
 // clock may only move by the time that passed.
@@ -462,6 +488,109 @@ void test_starts() {
     assert(!C::save_start(0) && !C::save_start(-5000000));
 }
 
+void test_power_date() {
+    constexpr PowerDate date{2026, 12, 28, 13, 24, 59, 0, {}};
+    static_assert(date.epoch() == 1798464299);
+    static_assert(PowerDate{2028, 2, 29, 0, 0, 0, 0, {}}.epoch() == 1835395200);
+    static_assert(PowerDate{2024, 1, 1, 0, 0, 0, 0, {}}.epoch() == kMinValidEpoch);
+    // powerd cancels a start with zeros.
+    static_assert(PowerDate{}.epoch() == 0);
+    static_assert(PowerDate{2026, 13, 1, 0, 0, 0, 0, {}}.epoch() == 0);
+    static_assert(PowerDate{2026, 1, 1, 24, 0, 0, 0, {}}.epoch() == 0);
+    static_assert(PowerDate{2107, 1, 1, 0, 0, 0, 0, {}}.epoch() == 0);
+}
+
+// The startup drive and a board that turns off with an alarm and on again.
+void test_scheduled_start() {
+    using F = TestFirmware;
+    using C = Clock<F>;
+    constexpr uint32_t now = 1798460000, start = now - 90000;
+    Parked drive{};
+    bool writable = true;
+    const auto park = [&](const Parked &parked) {
+        assert(F::registers[kRegAlarmEnable] == 0);
+        if (writable) drive = parked;
+        return writable;
+    };
+    const auto running = [&] {
+        F::refused = 0;
+        F::registers[kRegTime] = now;
+        F::registers[kRegAlarm] = start - kMinValidEpoch;
+        F::registers[kRegAlarmEnable] = F::registers[kRegAlarmPending] = 0;
+        writable = true;
+    };
+    const auto shut_down = [&](uint32_t when) { return C::set_alarm(when, start * int64_t{1000000}, park); };
+    const auto turn_on = [&](uint32_t at) {
+        F::registers[kRegTime] = at;
+        return C::end_alarm(C::sample(), drive);
+    };
+    const auto resumed = [&] {
+        return F::registers[kRegAlarm] == start - kMinValidEpoch && F::registers[kRegAlarmEnable] == 0 &&
+               !C::holds_alarm() && C::start(C::sample()) == start;
+    };
+
+    // The alarm turns the board on, and the clock's start is back afterwards.
+    running();
+    assert(shut_down(now + 120) == Alarm::set);
+    assert(F::registers[kRegAlarm] == now + 120 && F::registers[kRegAlarmEnable] == 1 && C::holds_alarm());
+    assert(turn_on(now + 125) == start && resumed());
+
+    // An alarm that went off earlier, as after Raspberry Pi OS, is cleared before a new one is set.
+    running();
+    F::registers[kRegAlarmPending] = 1;
+    assert(shut_down(now + 120) == Alarm::set && F::registers[kRegAlarmPending] == 0);
+    F::registers[kRegAlarmPending] = 1; // it went off
+    assert(turn_on(now + 125) == start && resumed() && F::registers[kRegAlarmPending] == 0);
+
+    // Someone turns the board on before: the alarm is off again.
+    running();
+    assert(shut_down(now + 7200) == Alarm::set);
+    assert(turn_on(now + 60) == start && resumed());
+
+    // A later schedule replaces an old copy, which fits no other alarm.
+    const Parked old = drive;
+    running();
+    assert(shut_down(now + 9000) == Alarm::set);
+    assert(C::end_alarm(C::sample(), old) == 0 && F::registers[kRegAlarm] == now + 9000);
+    assert(turn_on(now + 9005) == start && resumed());
+
+    // An alarm of Raspberry Pi OS is not taken for one of these.
+    F::registers[kRegAlarm] = now + 20000;
+    F::registers[kRegAlarmEnable] = 1;
+    assert(turn_on(now + 9100) == 0 && F::registers[kRegAlarm] == now + 20000 && F::registers[kRegAlarmEnable] == 1);
+
+    // Power lost while off, without a clock battery: no time, no alarm.
+    running();
+    assert(shut_down(now + 7200) == Alarm::set);
+    F::registers[kRegAlarm] = F::registers[kRegAlarmEnable] = 0;
+    assert(!C::holds_alarm() && turn_on(3) == 0 && F::registers[kRegAlarm] == 0);
+
+    // A time that has passed, or that the register cannot tell from a start.
+    running();
+    const auto writes = F::writes;
+    const Parked before = drive;
+    assert(shut_down(now) == Alarm::past && shut_down(now - 1) == Alarm::past);
+    assert(shut_down(0u - kMinValidEpoch) == Alarm::past);
+    assert(F::writes == writes && drive.alarm == before.alarm && resumed());
+
+    // Without a copy on the drive the register keeps the start.
+    writable = false;
+    assert(shut_down(now + 60) == Alarm::unsaved && F::writes == writes && resumed());
+
+    // The firmware takes the time but not the alarm, or stops while giving the register back.
+    running();
+    F::refused = 1u << kRegAlarmEnable;
+    assert(shut_down(now + 60) == Alarm::failed);
+    F::refused = 0;
+    assert(turn_on(now + 30) == start && resumed());
+    running();
+    assert(shut_down(now + 60) == Alarm::set);
+    F::refused = 1u << kRegAlarm;
+    assert(turn_on(now + 65) == start && C::holds_alarm());
+    F::refused = 0;
+    assert(turn_on(now + 95) == start && resumed());
+}
+
 // The values timed wrote on a Mac: the offset plus kern.monotonicclock_usecs is the calendar.
 void test_calendar_offset() {
     constexpr uint64_t monotonic = 24658550877227u;
@@ -492,6 +621,9 @@ int main() {
     test_clock();
     test_calendar_offset();
     test_starts();
+    test_sleep();
+    test_power_date();
+    test_scheduled_start();
     printf("[RTC-TEST] PASS: all Pi 5 hardware RTC framing, epoch/Y2038, battery, and write-back tests passed!\n");
     return 0;
 }

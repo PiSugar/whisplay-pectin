@@ -23,7 +23,6 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_sysctl_handle_opaque", "_sysctl_handle_opaque"),
     ("kpi_sysctl_unregister_oid", "_sysctl_unregister_oid"),
     ("kpi_mach_absolute_time", "_mach_absolute_time"),
-    ("kpi_mach_continuous_time", "_mach_continuous_time"),
     ("kpi_sysctl__kern_children", "_sysctl__kern_children"),
     ("kpi_ml_io_map", "_ml_io_map"),
     ("kpi_IOMallocData", "_IOMallocData"),
@@ -60,6 +59,12 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_ml_get_cpu_count", "_ml_get_cpu_count"),
     ("kpi_hz", "_hz"),
     ("kpi_IOFindBSDRoot", "_IOFindBSDRoot"),
+    ("kpi_PE_halt_restart", "_PE_halt_restart"),
+    ("kpi_panic", "_panic"),
+    ("kpi_IOPMRootDomainGetWillShutdown", "_IOPMRootDomainGetWillShutdown"),
+    ("kpi_vfs_shutdown_in_progress", "_vfs_shutdown_in_progress"),
+    ("kpi_vfs_shutdown_finished", "_vfs_shutdown_finished"),
+    ("kpi_vfs_last_completion_time", "_vfs_last_completion_time"),
     ("kpi_OSKextLoadKextWithIdentifier", "_OSKextLoadKextWithIdentifier"),
     # OSMetaClass & OSObject (raw preModLoad/postModLoad wrapped in iokit.cpp with sKextLock)
     ("kpi_OSMetaClass_preModLoad_raw", "__ZN11OSMetaClass10preModLoadEPKc"),
@@ -125,6 +130,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IORegistryEntry_setPropU64", "__ZN15IORegistryEntry11setPropertyEPKcyj"),
     ("kpi_IORegistryEntry_setPropBool", "__ZN15IORegistryEntry11setPropertyEPKcb"),
     ("kpi_IORegistryEntry_setPropObj", "__ZN15IORegistryEntry11setPropertyEPKcP8OSObject"),
+    ("kpi_IORegistryEntry_removeProperty", "__ZN15IORegistryEntry14removePropertyEPKc"),
     ("kpi_IORegistryEntry_getRegistryEntryID", "__ZN15IORegistryEntry18getRegistryEntryIDEv"),
     ("kpi_IOBSDNameMatching", "_IOBSDNameMatching"),
     ("kpi_IOBSDRegistryEntryForDeviceTree", "_IOBSDRegistryEntryForDeviceTree"),
@@ -166,6 +172,12 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOSurface_getBytesPerRow", "__ZNK9IOSurface14getBytesPerRowEv"),
     ("kpi_IOSurface_getBytesPerElement", "__ZNK9IOSurface18getBytesPerElementEv"),
     ("kpi_IOSurface_getPixelFormat", "__ZNK9IOSurface14getPixelFormatEv"),
+    ("kpi_IOSurface_getPlaneCount", "__ZNK9IOSurface13getPlaneCountEv"),
+    ("kpi_IOSurface_getPlaneOffset", "__ZNK9IOSurface14getPlaneOffsetEj"),
+    ("kpi_IOSurface_getPlaneBytesPerRow", "__ZNK9IOSurface19getPlaneBytesPerRowEj"),
+    ("kpi_IOSurface_increment_use_count", "__ZN9IOSurface19increment_use_countEv"),
+    ("kpi_IOSurface_decrement_use_count", "__ZN9IOSurface19decrement_use_countEv"),
+    ("kpi_IOSurface_getBulkAttachments", "__ZNK9IOSurface18getBulkAttachmentsEP34IOSurfaceColorAndSpatialKeysStructPm"),
     # IOMemoryDescriptor / IOBufferMemoryDescriptor / IOMemoryMap
     ("kpi_IOMemoryDescriptor_withPhysicalAddress", "__ZN18IOMemoryDescriptor19withPhysicalAddressEyyj"),
     ("kpi_IOMemoryDescriptor_map", "__ZN18IOMemoryDescriptor3mapEj"),
@@ -218,6 +230,8 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_mbuf_setdata", "_mbuf_setdata"),
     ("kpi_mbuf_data_to_physical", "_mbuf_data_to_physical"),
     ("kpi_mbuf_next", "_mbuf_next"),
+    ("kpi_mbuf_setnext", "_mbuf_setnext"),
+    ("kpi_mbuf_setflags_mask", "_mbuf_setflags_mask"),
     ("kpi_mbuf_setnextpkt", "_mbuf_setnextpkt"),
     ("kpi_mbuf_pkthdr_len", "_mbuf_pkthdr_len"),
     ("kpi_mbuf_pkthdr_setlen", "_mbuf_pkthdr_setlen"),
@@ -235,6 +249,10 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOMemoryDescriptor_getPhysicalAddress", "__ZN18IOMemoryDescriptor18getPhysicalAddressEv"),
     ("kpi_AppleUSBHostDMABufferMemoryDescriptor_inTaskWithOptions",
      "__ZN37AppleUSBHostDMABufferMemoryDescriptor17inTaskWithOptionsEP4taskjmmjP8IOMapper"),
+    ("kpi_AppleUSBXHCIEndpoint_transferEvent",
+     "__ZN20AppleUSBXHCIEndpoint13transferEventEPN15StandardUSBXHCI18StandardUSBXHCITRBEy"),
+    ("kpi_IOUSBHostDevice_internalDeviceRequest",
+     "__ZN15IOUSBHostDevice21internalDeviceRequestEP9IOServiceRN11StandardUSB13DeviceRequestEPvP18IOMemoryDescriptorRjP19IOUSBHostCompletionj"),
     ("kpi_AppleUSBXHCIPCI_start", "__ZN15AppleUSBXHCIPCI5startEP9IOService"),
     ("kpi_AppleUSBXHCI_interruptOccurred",
      "__ZN12AppleUSBXHCI17interruptOccurredEP22IOInterruptEventSourcei"),
@@ -321,8 +339,6 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOAudioDevice_start", "__ZN13IOAudioDevice5startEP9IOService"),
     ("kpi_IOAudioDevice_init", "__ZN13IOAudioDevice4initEP12OSDictionary"),
     ("kpi_IOAudioDevice_initHardware", "__ZN13IOAudioDevice12initHardwareEP9IOService"),
-    ("kpi_IOAudioDevice_getPowerState", "__ZN13IOAudioDevice13getPowerStateEv"),
-    ("kpi_IOAudioDevice_getPendingPowerState", "__ZN13IOAudioDevice20getPendingPowerStateEv"),
     ("kpi_IOAudioDevice_setDeviceName", "__ZN13IOAudioDevice13setDeviceNameEPKc"),
     ("kpi_IOAudioDevice_setManufacturerName", "__ZN13IOAudioDevice19setManufacturerNameEPKc"),
     ("kpi_IOAudioDevice_setDeviceModelName", "__ZN13IOAudioDevice18setDeviceModelNameEPKc"),
@@ -334,7 +350,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOWorkLoop_addEventSource", "__ZN10IOWorkLoop14addEventSourceEP13IOEventSource"),
     ("kpi_IOWorkLoop_removeEventSource", "__ZN10IOWorkLoop17removeEventSourceEP13IOEventSource"),
     ("kpi_IOAudioEngine_ctor", "__ZN13IOAudioEngineC2EPK11OSMetaClass"),
-    ("kpi_IOAudioEngine_dtor", "__ZN13IOAudioEngineD1Ev"),
+    ("kpi_IOAudioEngine_dtor", "__ZN13IOAudioEngineD2Ev"),
     ("kpi_IOAudioEngine_free", "__ZN13IOAudioEngine4freeEv"),
     ("kpi_IOAudioEngine_init", "__ZN13IOAudioEngine4initEP12OSDictionary"),
     ("kpi_IOAudioEngine_initHardware", "__ZN13IOAudioEngine12initHardwareEP9IOService"),
@@ -371,8 +387,13 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOService_PMinit", "__ZN9IOService6PMinitEv"),
     ("kpi_IOService_joinPMtree", "__ZN9IOService10joinPMtreeEPS_"),
     ("kpi_IOService_getPMRootDomain", "__ZN9IOService15getPMRootDomainEv"),
+    ("kpi_IOPMrootDomain_registerPMSettingController", "__ZN14IOPMrootDomain27registerPMSettingControllerEPPK8OSSymbolPFiP8OSObjectS2_S5_mES5_mPS5_"),
+    ("kpi_registerPrioritySleepWakeInterest", "_registerPrioritySleepWakeInterest"),
+    ("kpi_OSSymbol_withCString", "__ZN8OSSymbol11withCStringEPKc"),
     ("kpi_IOService_registerPowerDriver", "__ZN9IOService19registerPowerDriverEPS_P14IOPMPowerStatem"),
     ("kpi_IOService_makeUsable", "__ZN9IOService10makeUsableEv"),
+    ("kpi_IOService_addPowerChild", "__ZN9IOService13addPowerChildEPS_"),
+    ("kpi_IOService_getProvider", "__ZNK9IOService11getProviderEv"),
     ("kpi_IOService_changePowerStateTo", "__ZN9IOService18changePowerStateToEm"),
     ("kpi_IOService_systemWillShutdown", "__ZN9IOService18systemWillShutdownEj"),
     ("kpi_vtable_AppleUSBHostController", "__ZTV22AppleUSBHostController"),
@@ -409,6 +430,34 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
      "__ZN13IOUSBHostPipe24withDescriptorsAndOwnersEPKN11StandardUSB18EndpointDescriptorEPKNS0_23ConfigurationDescriptorEP22AppleUSBHostControllerP15IOUSBHostDeviceP18IOUSBHostInterfaceht"),
     ("kpi_IOUSBHostPipe_getEndpointDescriptor",
      "__ZN13IOUSBHostPipe21getEndpointDescriptorENS_29tGetEndpointDescriptorOptionsE"),
+    ("kpi_IOPMPowerSource_powerSource", "__ZN15IOPMPowerSource11powerSourceEv"),
+    # USB device mode (drivers/usb/device)
+    ("kpi_vtable_IOUSBDeviceController", "__ZTV21IOUSBDeviceController"),
+    ("kpi_gMetaClass_IOUSBDeviceController", "__ZN21IOUSBDeviceController10gMetaClassE"),
+    ("kpi_IOUSBDeviceController_ctor", "__ZN21IOUSBDeviceControllerC2EPK11OSMetaClass"),
+    ("kpi_IOUSBDeviceController_start", "__ZN21IOUSBDeviceController5startEP9IOService"),
+    ("kpi_IOUSBDeviceController_readyForHost", "__ZN21IOUSBDeviceController12readyForHostEv"),
+    ("kpi_IOUSBDeviceController_completeEndpointIO", "__ZN21IOUSBDeviceController18completeEndpointIOEP24_IOUSBDeviceIORequestTag"),
+    ("kpi_IOUSBDeviceController_handleUSBReset", "__ZN21IOUSBDeviceController14handleUSBResetEv"),
+    ("kpi_IOUSBDeviceController_handleUSBConnectionDone", "__ZN21IOUSBDeviceController23handleUSBConnectionDoneEv"),
+    ("kpi_IOUSBDeviceController_handleUSBSoftDisconnect", "__ZN21IOUSBDeviceController23handleUSBSoftDisconnectEv"),
+    ("kpi_IOUSBDeviceController_defaultPowerState", "__ZN21IOUSBDeviceController17defaultPowerStateEv"),
+    ("kpi_IOUSBDeviceControlRequest_inputSetupPacket", "__ZN25IOUSBDeviceControlRequest16inputSetupPacketEPh"),
+    ("kpi_IOUSBDeviceControlRequest_processSetupPacket", "__ZN25IOUSBDeviceControlRequest18processSetupPacketEv"),
+    ("kpi_IOUSBDeviceControlRequest_inputDataPacket", "__ZN25IOUSBDeviceControlRequest15inputDataPacketEPhy"),
+    ("kpi_IOUSBDeviceControlRequest_reset", "__ZN25IOUSBDeviceControlRequest5resetEv"),
+    ("kpi_IOUSBDeviceInterface_getAlternateSettingCount", "__ZNK20IOUSBDeviceInterface24getAlternateSettingCountEv"),
+    ("kpi_IOUSBDeviceInterface_getPipeCountForAlternateSetting", "__ZN20IOUSBDeviceInterface31getPipeCountForAlternateSettingEh"),
+    ("kpi_IOUSBDeviceInterface_getPipeForAlternateSetting", "__ZN20IOUSBDeviceInterface26getPipeForAlternateSettingEih"),
+    ("kpi_IOUSBDevicePipe_getDirection", "__ZN15IOUSBDevicePipe12getDirectionEv"),
+    ("kpi_IOWorkLoop_workLoop", "__ZN10IOWorkLoop8workLoopEv"),
+    ("kpi_IOFilterInterruptEventSource_create",
+     "__ZN28IOFilterInterruptEventSource26filterInterruptEventSourceEP8OSObjectPFvS1_P22IOInterruptEventSourceiEPFbS1_PS_EP9IOServicei"),
+    ("kpi_IOInterruptEventSource_enable", "__ZN22IOInterruptEventSource6enableEv"),
+    ("kpi_IOInterruptEventSource_disable", "__ZN22IOInterruptEventSource7disableEv"),
+    ("kpi_IOBufferMemoryDescriptor_inTaskWithPhysicalMask",
+     "__ZN24IOBufferMemoryDescriptor22inTaskWithPhysicalMaskEP4taskjyy"),
+    ("kpi_OSArray_getObject", "__ZNK7OSArray9getObjectEj"),
 ]
 
 
@@ -550,6 +599,16 @@ def check_sysctls(raw, symbols, spans, sysctls):
     return addresses
 
 
+def check_code(raw, spans, name, address):
+    """Clang fills functions that must not run, such as the D1 destructor of an abstract class, with a trap."""
+    offset = file_offset_for(spans, address)
+    if offset is None:
+        return
+    first, second = struct.unpack_from("<2I", raw, offset)
+    if (second if first == 0xd503245f else first) == 0xd4200020:  # bti c, brk #1
+        raise ValueError(f"{name}: {address:#x} is a trap")
+
+
 def link_addresses(path):
     if path is None:
         # Distinct dummy addresses keep the compile-only link useful.
@@ -561,6 +620,8 @@ def link_addresses(path):
     addresses = {name: symbols[export] for name, export in REQUIRED_KPIS}
     check_tables(raw, symbols, PROFILE["tables"])
     spans = segments_of(raw)
+    for name, export in REQUIRED_KPIS:
+        check_code(raw, spans, export, addresses[name])
     for name, (segment, value) in PROFILE["private"].items():
         address = int(value, 16)
         if not any(label == segment and begin <= address < end for label, begin, end, _ in spans):

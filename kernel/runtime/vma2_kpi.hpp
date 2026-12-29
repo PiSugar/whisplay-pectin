@@ -7,6 +7,7 @@ namespace pectin {
 
 // The assembly bridge copies argument words to the Darwin variadic stack.
 extern "C" void pectin_darwin_iolog_tramp(const char *fmt, const uint64_t *args, size_t count);
+extern "C" [[noreturn]] void pectin_darwin_panic_tramp(const char *fmt, const uint64_t *args, size_t count);
 
 template <typename T>
 inline uint64_t to_darwin_vararg(T v) noexcept {
@@ -27,6 +28,12 @@ inline void klog(const char *fmt, Args... args) noexcept {
         const uint64_t packed[sizeof...(Args)] = {to_darwin_vararg(args)...};
         pectin_darwin_iolog_tramp(fmt, packed, sizeof...(Args));
     }
+}
+
+template <typename... Args>
+[[noreturn]] inline void panic(const char *fmt, Args... args) noexcept {
+    const uint64_t packed[sizeof...(Args)] = {to_darwin_vararg(args)...};
+    pectin_darwin_panic_tramp(fmt, packed, sizeof...(Args));
 }
 
 inline void mem_zero(void *dst, size_t len) noexcept {

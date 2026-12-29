@@ -5,7 +5,6 @@
 #include <cstring>
 
 using namespace pectin;
-using namespace pectin::v3d_svc;
 
 namespace {
 enum class Fail { Table, Object, Initialize, Attach, Start, None };

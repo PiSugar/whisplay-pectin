@@ -4,6 +4,30 @@
 
 namespace pectin::rtc {
 
+// IOPMCalendarStruct: when macOS asks for a start, in UTC. All zero cancels it.
+struct PowerDate {
+    uint32_t year;
+    uint8_t month, day, hour, minute, second, selector;
+    uint8_t padding[2];
+
+    // Zero for no date, and for one the clock cannot hold.
+    constexpr uint32_t epoch() const noexcept {
+        if (year < 2024 || year > 2106 || month < 1 || month > 12 || day < 1 || day > 31 ||
+            hour > 23 || minute > 59 || second > 59) return 0;
+        const uint32_t y = year - (month < 3), m = (month + 9u) % 12u;
+        const uint64_t days = uint64_t{365} * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719468;
+        const uint64_t seconds = days * 86400 + hour * 3600u + minute * 60u + second;
+        return is_valid_epoch_u64(seconds) ? static_cast<uint32_t>(seconds) : 0;
+    }
+};
+static_assert(sizeof(PowerDate) == 12);
+
+// The clock's start while an alarm has its register, and the alarm it made room for.
+struct Parked {
+    uint32_t alarm{};
+    uint32_t start{};
+};
+
 // Firmware reports a whole number of seconds. An unreadable PMIC and an
 // uninitialised clock both yield zero to IORTC, but only the latter has
 // a sample worth publishing to the registry.
@@ -23,6 +47,7 @@ struct Snapshot {
 };
 
 enum class Change { invalid, deferred, stored, failed };
+enum class Alarm { past, unsaved, failed, set };
 
 // timed keeps the calendar as kern.monotonicclock_usecs plus the offset in
 // kern.monotoniclock_offset_usecs, which Apple's clocks provide and store.
@@ -46,6 +71,20 @@ constexpr bool to_calendar(int64_t offset_usecs, uint64_t monotonic_usecs,
 
 } // namespace offset
 
+// Counts on from a base with the timer's hardware counter. That keeps running while
+// the board sleeps, as XNU expects: on waking it takes the growth of this clock over
+// mach_absolute_time for the time asleep, and mach_continuous_time only follows then.
+struct Monotonic {
+    uint64_t base_usecs{};
+    uint64_t start{};
+
+    constexpr uint64_t usecs(uint64_t ticks, uint64_t frequency) const noexcept {
+        const uint64_t passed = ticks - start;
+        return base_usecs + passed / frequency * offset::kUsecPerSec +
+               passed % frequency * offset::kUsecPerSec / frequency;
+    }
+};
+
 // The service serialises writes. A failed mailbox operation must leave
 // the previous successful time and timestamp intact for the next retry.
 template<class Firmware>
@@ -60,6 +99,10 @@ class Clock {
     // Distances from 2024 wrap below zero for a start before it, down to 1970.
     static constexpr bool is_alarm_time(uint32_t value) noexcept {
         return value >= kMinValidEpoch && value < 0u - kMinValidEpoch;
+    }
+
+    static constexpr int64_t start_of(int64_t offset_usecs) noexcept {
+        return (offset_usecs + 500000) / static_cast<int64_t>(offset::kUsecPerSec);
     }
 
 public:
@@ -107,13 +150,48 @@ public:
     // Saves the start that belongs to an offset. An unchanged one is not
     // rewritten, and an enabled alarm belongs to another system.
     static bool save_start(int64_t offset_usecs) noexcept {
-        const int64_t start = (offset_usecs + 500000) / static_cast<int64_t>(offset::kUsecPerSec);
+        const int64_t start = start_of(offset_usecs);
         if (start <= 0 || start > int64_t{kMaxValidEpoch} || !alarm_free()) return false;
         const uint32_t distance = static_cast<uint32_t>(start) - kMinValidEpoch;
         if (is_alarm_time(distance)) return false;
         uint32_t saved = 0;
         if (Firmware::get(kRegAlarm, saved) && saved == distance) return true;
         return Firmware::set(kRegAlarm, distance) && Firmware::get(kRegAlarm, saved) && saved == distance;
+    }
+
+    // Has the board turn on at a time. The alarm takes the register from the
+    // clock's start, so without a copy of that start no alarm is set.
+    template<class Park>
+    static Alarm set_alarm(uint32_t when, int64_t offset_usecs, Park park) noexcept {
+        const auto now = sample();
+        if (!now.valid() || when <= now.raw || !is_alarm_time(when)) return Alarm::past;
+        const int64_t start = start_of(offset_usecs);
+        if (start <= 0 || start > int64_t{now.raw}) return Alarm::unsaved;
+        if (!park(Parked{when, static_cast<uint32_t>(start)})) return Alarm::unsaved;
+        uint32_t held = 0, enabled = 0;
+        // An alarm that already went off may still be marked, also one of another system.
+        return Firmware::set(kRegAlarmPending, 1) &&
+                       Firmware::set(kRegAlarm, when) && Firmware::set(kRegAlarmEnable, 1) &&
+                       Firmware::get(kRegAlarm, held) && held == when &&
+                       Firmware::get(kRegAlarmEnable, enabled) && (enabled & 1)
+                   ? Alarm::set : Alarm::failed;
+    }
+
+    static bool holds_alarm() noexcept {
+        uint32_t held = 0;
+        return Firmware::get(kRegAlarm, held) && is_alarm_time(held);
+    }
+
+    // Takes the register back from an alarm that set_alarm() set, whether it
+    // turned the board on or not. Zero if the copy belongs to another alarm.
+    static uint32_t end_alarm(const Sample &time, const Parked &parked) noexcept {
+        uint32_t held = 0;
+        if (!time.valid() || !holds_alarm() || !Firmware::get(kRegAlarm, held) || held != parked.alarm ||
+            parked.start == 0 || parked.start > time.raw) return 0;
+        // Until the start is back in the register, the copy still matches it.
+        if (Firmware::set(kRegAlarmEnable, 0) && Firmware::set(kRegAlarmPending, 1))
+            save_start(static_cast<int64_t>(parked.start * offset::kUsecPerSec));
+        return parked.start;
     }
 
     Change update(uint64_t seconds, uint32_t ns, uint64_t now, uint32_t &written) noexcept {

@@ -13,6 +13,7 @@
 #include "broadcom/common/v3d_device_info.h"
 #include "broadcom/clif/clif_dump.h"
 #include "clif_output.h"
+#include "attr_records.h"
 #include "broadcom/cle/v3d_decoder.h"
 #include "broadcom/qpu/qpu_instr.h"
 #include "drm-uapi/v3d_drm.h"
@@ -128,14 +129,16 @@ check_addresses(struct vctx *v, struct v3d_group *grp, const uint8_t *p, uint32_
  * compiler may schedule them apart. Their upper bits are the 32-byte-aligned
  * texture / sampler state
  * addresses. Those states, and the texture memory itself, must lie in job
- * BOs. */
+ * BOs. vpm gets a bit for each input value that the code loads. */
 static void
-check_shader(struct vctx *v, uint32_t addr, uint32_t unif, const char *what)
+check_shader(struct vctx *v, uint32_t addr, uint32_t unif, const char *what, uint32_t *vpm)
 {
    if (addr & 7)
       ERR(v, "%s code address 0x%08x not 8-byte aligned", what, addr);
    uint32_t thrsw = 0, n = 0, nunif = 0;
    unsigned tmu_param = 0;   /* index of the next wrtmuc within this lookup */
+   uint32_t from_unif[64];   /* the uniform that was last loaded into each register */
+   memset(from_unif, 0xff, sizeof(from_unif));
    for (uint32_t i = 0; i < 16384; i++) {
       const uint8_t *p = vaddr(v, addr + i * 8, 8);
       if (!p)
@@ -154,6 +157,12 @@ check_shader(struct vctx *v, uint32_t addr, uint32_t unif, const char *what)
       bool reads_unif = false, is_wrtmuc = false, triggers = false;
       if (instr.type == V3D_QPU_INSTR_TYPE_ALU) {
          thrsw += instr.sig.thrsw;
+         if (vpm && instr.alu.add.op == V3D_QPU_A_LDVPMV_IN) {
+            uint32_t at = instr.sig.small_imm_a ? 31 : from_unif[instr.alu.add.a.raddr & 63];
+            if (instr.sig.small_imm_a)
+               v3d_qpu_small_imm_unpack(v->dev->devinfo, instr.alu.add.a.raddr, &at);
+            *vpm |= 1u << MIN2(at, 31);
+         }
          reads_unif = instr.sig.ldunif || instr.sig.ldunifrf;
          is_wrtmuc = instr.sig.wrtmuc;
          const struct { bool magic; uint8_t waddr; } wr[2] = {
@@ -176,6 +185,8 @@ check_shader(struct vctx *v, uint32_t addr, uint32_t unif, const char *what)
          }
          uint32_t w;
          memcpy(&w, u, 4);
+         if (instr.type == V3D_QPU_INSTR_TYPE_ALU && !is_wrtmuc)
+            from_unif[instr.sig.ldunifrf ? instr.sig_addr & 63 : 0] = w;
          if (is_wrtmuc) {
             const bool is_p1 = tmu_param == 1;
             const bool is_p2 = tmu_param >= 2;
@@ -228,6 +239,9 @@ check_shader(struct vctx *v, uint32_t addr, uint32_t unif, const char *what)
       ERR(v, "%s at 0x%08x (%u instructions) has no thread end", what, addr, n);
 }
 
+/* the attribute records of the last shader record, for test_v3d71_cl.c */
+struct attr_records attr_records;
+
 static void
 check_shader_record(struct vctx *v, uint32_t rec, uint32_t num_attrs, bool after_gs)
 {
@@ -244,21 +258,59 @@ check_shader_record(struct vctx *v, uint32_t rec, uint32_t num_attrs, bool after
    }
    struct V3D71_GL_SHADER_STATE_RECORD r;
    V3D71_GL_SHADER_STATE_RECORD_unpack(p, &r);
+   attr_records = (struct attr_records){ .count = num_attrs };
    check_shader(v, r.coordinate_shader_code_address, r.coordinate_shader_uniforms_address,
-                "coordinate shader");
-   check_shader(v, r.vertex_shader_code_address, r.vertex_shader_uniforms_address, "vertex shader");
+                "coordinate shader", &attr_records.vpm[0]);
+   check_shader(v, r.vertex_shader_code_address, r.vertex_shader_uniforms_address, "vertex shader",
+                &attr_records.vpm[1]);
    check_shader(v, r.fragment_shader_code_address, r.fragment_shader_uniforms_address,
-                "fragment shader");
+                "fragment shader", NULL);
    if (!lookup(v, r.coordinate_shader_uniforms_address, 4) ||
        !lookup(v, r.vertex_shader_uniforms_address, 4) ||
        !lookup(v, r.fragment_shader_uniforms_address, 4))
       ERR(v, "shader record 0x%08x: uniform stream outside the job BOs", rec);
+   const uint32_t ids[2] = {
+      r.vertex_id_read_by_coordinate_shader + r.instance_id_read_by_coordinate_shader +
+         r.base_instance_id_read_by_coordinate_shader,
+      r.vertex_id_read_by_vertex_shader + r.instance_id_read_by_vertex_shader +
+         r.base_instance_id_read_by_vertex_shader };
+   /* without an input segment the values share the output's */
+   const uint32_t sectors[2] = {
+      r.coordinate_shader_input_vpm_segment_size ? r.coordinate_shader_input_vpm_segment_size
+                                                 : r.coordinate_shader_output_vpm_segment_size,
+      r.vertex_shader_input_vpm_segment_size ? r.vertex_shader_input_vpm_segment_size
+                                             : r.vertex_shader_output_vpm_segment_size };
+   uint32_t values[2] = {0}, first[2] = {0};
    for (uint32_t i = 0; i < num_attrs; i++) {
       struct V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD a;
       V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_unpack(
          p + V3D71_GL_SHADER_STATE_RECORD_length + i * V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_length, &a);
       if (!lookup(v, a.address, 4))
          ERR(v, "attribute %u address 0x%08x outside the job BOs", i, a.address);
+      const uint32_t reads[2] = { a.number_of_values_read_by_coordinate_shader,
+                                  a.number_of_values_read_by_vertex_shader };
+      for (unsigned k = 0; k < 2; k++) {
+         values[k] += reads[k];
+         if (i == 0)
+            first[k] = reads[k];
+      }
+      if (i < 16) {
+         attr_records.bin[i] = a.number_of_values_read_by_coordinate_shader;
+         attr_records.render[i] = a.number_of_values_read_by_vertex_shader;
+         attr_records.address[i] = a.address;
+         attr_records.stride[i] = a.stride;
+         attr_records.divisor[i] = a.instance_divisor;
+      }
+   }
+   for (unsigned k = 0; k < 2; k++) {
+      const char *what = k ? "vertex" : "coordinate";
+      if (!values[k])   /* GFXH-930: the GPU hangs */
+         ERR(v, "shader record 0x%08x: the %s shader reads no attribute", rec, what);
+      if (ids[k] && !first[k])   /* GFXH-1602: the ids are wrong */
+         ERR(v, "shader record 0x%08x: the %s shader reads an id, but not attribute 0", rec, what);
+      if (ids[k] + values[k] > 8 * sectors[k])
+         ERR(v, "shader record 0x%08x: the %s shader reads %u values, its segment has room for %u", rec, what,
+             ids[k] + values[k], 8 * sectors[k]);
    }
 }
 
@@ -279,9 +331,9 @@ check_gs_shader_record(struct vctx *v, uint32_t rec, uint32_t num_attrs)
    struct V3D71_GEOMETRY_SHADER_STATE_RECORD g;
    V3D71_GEOMETRY_SHADER_STATE_RECORD_unpack(p, &g);
    check_shader(v, g.geometry_bin_mode_shader_code_address, g.geometry_bin_mode_shader_uniforms_address,
-                "geometry shader (bin)");
+                "geometry shader (bin)", NULL);
    check_shader(v, g.geometry_render_mode_shader_code_address, g.geometry_render_mode_shader_uniforms_address,
-                "geometry shader (render)");
+                "geometry shader (render)", NULL);
    if (!lookup(v, g.geometry_bin_mode_shader_uniforms_address, 4) ||
        !lookup(v, g.geometry_render_mode_shader_uniforms_address, 4))
       ERR(v, "GS shader record 0x%08x: uniform stream outside the job BOs", rec);

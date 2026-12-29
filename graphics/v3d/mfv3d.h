@@ -528,6 +528,14 @@ struct mf_zs_target {
    bool load, store;
 };
 
+/* The early depth test compares in one direction for a whole job. */
+enum mf_early_depth {
+   MF_EARLY_DEPTH_NONE = 0,   /* no draw can use it */
+   MF_EARLY_DEPTH_EITHER,     /* only EQUAL and NEVER so far */
+   MF_EARLY_DEPTH_LESS,
+   MF_EARLY_DEPTH_GREATER,
+};
+
 struct mf_job {
    /* Half-open pixel extent of contiguous loaded tiles stored by the RCL.
     * Empty when callers cannot assume preservation outside a rectangle. */
@@ -555,6 +563,7 @@ struct mf_job {
    enum mf_format zs_format;
    float clear_depth;
    uint8_t clear_stencil;
+   enum mf_early_depth early_depth;
    enum mf_load_action load;
    float clear_color[4];
    uint32_t width, height;

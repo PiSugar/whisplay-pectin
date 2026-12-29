@@ -280,4 +280,8 @@ struct WriteLimiter {
 
 bool register_rtc() noexcept;
 
+// Once the startup disk is known and before any process runs: gives the
+// monotonic clock back the start that a scheduled start moved to that disk.
+void resume_start() noexcept;
+
 } // namespace pectin::rtc

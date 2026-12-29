@@ -49,14 +49,20 @@ xcrun clang $CFLAGS -I"$llvm_inc" -Wl,-dead_strip "$root/tests/graphics/test_uno
 
 # Assemble synthetic AIR modules with the same LLVM used by the driver.
 read -ra llvm_libs < "$out/llvm-static.libs"
-rm -rf config-cache prepared-cache
-for name in clip config bits grid partial_groups argument_buffer targets address_space read opencl; do
+rm -rf config-cache prepared-cache early-depth-cache
+for name in clip config bits grid partial_groups argument_buffer targets address_space read opencl early_depth; do
     "$("$llvm_config" --bindir)/llvm-as" "$root/tests/graphics/air-unit/$name.ll" -o "$name.bc"
     # This host-only executable links the local LLVM archives.
     xcrun clang $CFLAGS -mmacosx-version-min="$(sw_vers -productVersion)" -Wl,-dead_strip "$root/tests/graphics/test_$name.c" -o "$name" \
         "$out/lib/libair2nir.a" "$out/lib/libmfv3d.a" libdiagnostics.a "$out/lib/libpectin_mesa.a" \
         "$out/obj/mfcs_zstd_stubs.o" -L"$("$llvm_config" --libdir)" "${llvm_libs[@]}" "${libs[@]}" -framework IOKit
-    "./$name"
+    if [[ "$name" == early_depth ]]; then
+        # with an empty shader cache, then with a full one
+        "./$name" early-depth-cache
+        "./$name" early-depth-cache
+    else
+        "./$name"
+    fi
 done
 for check in thread address,undefined; do
     xcrun clang -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -fsanitize="$check" -fno-sanitize-recover=all \
@@ -74,6 +80,14 @@ xcrun clang $CFLAGS -mmacosx-version-min="$(sw_vers -productVersion)" -Wl,-dead_
     "$out/lib/libair2nir.a" "$out/lib/libmfv3d.a" libdiagnostics.a "$out/lib/libpectin_mesa.a" \
     "$out/obj/mfcs_zstd_stubs.o" -L"$("$llvm_config" --libdir)" "${llvm_libs[@]}" "${libs[@]}" -framework IOKit
 ASAN_OPTIONS=detect_container_overflow=0 ./shared_jobs
+# Threads that draw while another one compiles a kernel. Uses the module of partial_groups above.
+for check in thread address,undefined; do
+    xcrun clang $CFLAGS -mmacosx-version-min="$(sw_vers -productVersion)" -Wl,-dead_strip -fsanitize="$check" -fno-sanitize-recover=all \
+        "$root/tests/graphics/test_compile_lock.c" "$ROOT"/v3d/mfv3d_{device,shader,job,offline,iokit}.c -o compile_lock \
+        "$out/lib/libair2nir.a" "$out/lib/libpectin_mesa.a" \
+        "$out/obj/mfcs_zstd_stubs.o" -L"$("$llvm_config" --libdir)" "${llvm_libs[@]}" "${libs[@]}" -framework IOKit
+    ASAN_OPTIONS=detect_container_overflow=0 TSAN_OPTIONS=halt_on_error=1 ./compile_lock
+done
 
 for name in prepared register_intervals byte_dot v3d71_cl mfws; do
     xcrun clang $CFLAGS -fsanitize=address,undefined -fno-sanitize-recover=all "$root/tests/graphics/test_$name.c" -o "$name" \

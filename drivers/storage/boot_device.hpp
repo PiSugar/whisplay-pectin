@@ -25,7 +25,9 @@ struct OSDictionary;
 namespace fan { struct Config; }
 namespace led { struct Config; }
 namespace header { struct Config; }
+namespace sd { enum class Queueing : uint8_t; }
 namespace xhci::host { struct Tuning; }
+namespace supply { struct Supply; }
 }
 
 namespace pectin::bootdev {
@@ -49,6 +51,16 @@ const header::Config &ports() noexcept;
 const fan::Config &cooling() noexcept;
 // ACT LED wiring and trigger; not valid when the tree describes another layout.
 const led::Config &activity_led() noexcept;
+// Which microSD cards may queue commands. Off without a readable tree.
+sd::Queueing sd_queueing() noexcept;
+
+// True when config.txt makes the USB-C port a USB device.
+bool usb_c_device() noexcept;
+// Whether cmdline.txt loads snd-dummy.
+bool dummy_audio() noexcept;
+
+// The power supply as the bootloader describes it.
+const supply::Supply &power_supply() noexcept;
 
 /* Read an HDMI controller's compatible string and DMA40 request from the firmware FDT. */
 const char *hdmi_audio_route(uint32_t port, uint32_t &dma_request) noexcept;
@@ -63,6 +75,10 @@ uint32_t pcie1_link_speed() noexcept;
 /* Backup battery charging voltage from trickle-charge-microvolt on the firmware's rpi_rtc node,
  * which config.txt sets with dtparam=rtc_bbat_vchg. False when the tree does not say. */
 bool rtc_charge_microvolts(uint32_t &microvolts) noexcept;
+
+/* Seconds macOS has to start, from kernel_watchdog_timeout in config.txt. The firmware puts it on the
+ * command line. 0: no limit. */
+uint32_t watchdog_open_timeout() noexcept;
 
 /* True if cmdline.txt on the boot partition named the startup partition (root=PARTUUID=...). */
 bool has_recorded_root() noexcept;

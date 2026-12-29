@@ -113,20 +113,6 @@ constexpr bool lost_queue(Outcome result) noexcept {
     return result == Outcome::out_of_sync || result == Outcome::timeout;
 }
 
-// The I/O queue alone uses opcode 02h for Read. Never replay a mutation.
-// An invalid queue always needs recovery, even when the caller must fail.
-template<class Issue, class Fatal, class Reset>
-bool run_io(const Command &cmd, Issue issue, Fatal fatal, Reset reset) noexcept {
-    bool may_repeat = (cmd.word[0] & 0xff) == 2;
-    for (;;) {
-        const auto result = issue(cmd);
-        if (result == Outcome::success) return true;
-        if ((lost_queue(result) || fatal()) && !reset()) return false;
-        if (!may_repeat || result == Outcome::no_retry) return false;
-        may_repeat = false;
-    }
-}
-
 struct Cursor {
     uint16_t tail, head, next;
     bool phase;

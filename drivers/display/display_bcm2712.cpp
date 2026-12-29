@@ -14,6 +14,8 @@
 #include "swap.hpp"
 #include "cursor.hpp"
 #include "hvs_plane.hpp"
+#include "display_iommu.hpp"
+#include "film_layer.hpp"
 #include "board_planes.hpp"
 #include "board_timing.hpp"
 #include "scanout_storage.hpp"
@@ -169,6 +171,7 @@ IOLock *g_swaps_lock = nullptr;
 AwaitedSwaps g_awaited{};
 SurfaceDisplays g_surface_displays{};
 tint::Displays g_tints{};   /* g_swaps_lock, which tint_wait() sleeps on */
+uint32_t g_refused_film = 0;   /* the same: a film's surface that the display cannot show, until tint_wait() reports it */
 IOLock *g_dual_lock = nullptr;
 uintptr_t g_dual_owner = 0;
 task_t g_dual_task = nullptr;
@@ -224,6 +227,9 @@ constexpr unsigned filter_address(bool secondary) noexcept {
 static_assert(scanout_image::fits(list_base(false)) && scanout_image::fits(list_base(true)));
 static_assert(sizeof(scanout_image::Image::words) <= kListWords * sizeof(uint32_t));
 static_assert(2 * hvs::Plane::limit + 1 <= kListWords);
+static_assert(film::Plane::limit - 1 + hvs::Plane::limit + 1 <= kListWords);
+// The largest film with 10 bits, and room for the offset of its first plane.
+static_assert(uint64_t(film::max_width) * film::max_height * 3 + 65536 <= iommu::window_bytes - kHostPageSize);
 static_assert(filter_address(false) + hvs::filter_words <= list_base(true));
 static_assert(filter_address(true) + hvs::filter_words <= 4096);
 
@@ -307,7 +313,8 @@ void hvs_eof_irq_handler(OSObject *, void *, IOService *, int) noexcept {
     if (to_mask) g_hvs_intc.wr32(kL2CpuMaskSet, to_mask);
     g_hvs_intc.wr32(kL2CpuClear, st);
     uint64_t now_ticks = 0ULL;
-    if (st & keep_mask) __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now_ticks));
+    // Unlike the counter register, this excludes sleep, as the clocks of the clients do.
+    if (st & keep_mask) now_ticks = kpi_mach_absolute_time();
     const uint32_t pri_bit = hvs_eof_bit(g_primary.hvs_ch);
     const uint32_t sec_bit = (g_secondary.hvs_ch != g_primary.hvs_ch)
         ? hvs_eof_bit(g_secondary.hvs_ch) : 0u;
@@ -386,6 +393,23 @@ inline uint32_t hvs_dl_reg(uint32_t ch) noexcept {
                      d.pointer_tint);
 }
 
+// The film of the primary output, under its fb_lock. `lock` is taken before it. Its owner alone fills and
+// empties windows, and switches the address translation.
+struct FilmState {
+    film::Layers layers{};
+    film::Picture picture{};
+    film::Windows windows{};
+    struct { IOSurface *surface; IOMemoryDescriptor *memory; } pictures[film::Windows::count]{};
+    IOLock *lock = nullptr;
+    const void *client = nullptr;   // the connection that sent it
+    uint32_t refused_format = 0;
+    uint32_t held = 0;              // atomic: a picture waits for the end of a frame
+} g_film;
+
+film::Layers::Show film_show(const DisplayState &d) noexcept {
+    return &d == &g_primary ? g_film.layers.show : film::Layers::Show::desktop;
+}
+
 void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
     if (d.blocked()) return;
     if (!d.cursor_memory.valid()) return;
@@ -403,13 +427,25 @@ void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
                         : (slot_b != lact && slot_b != armed) ? slot_b
                         : slot_c;
     const uint32_t base = kHvs6DlistOff + slot * 4u;
+    using Show = film::Layers::Show;
+    const auto show = film_show(d);
+    // Before the list names it, and also while nothing is shown.
+    if (&d == &g_primary) g_film.windows.lists[(slot - slot_a) / kListWords] = show == Show::film ? g_film.windows.current : film::Windows::none;
     if (d.blanked) {
         g_hvs.wr32(base, hvs::end);
     } else {
         const unsigned filter = filter_address(d.secondary);
-        const hvs::Desktop desktop(d.hvs_primary, d.scan_layout, d.fb.width, d.fb.height, d.port, filter,
-                                   d.desktop_area);
-        for (unsigned i = 0; i < desktop.size; ++i) g_hvs.wr32(base + 4 * i, desktop.words[i]);
+        unsigned below = 0;
+        if (show == Show::film) {
+            const film::Plane plane(d.hvs_primary, g_film.picture, g_hvs_d0, d.port, filter);
+            below = plane.size;
+            for (unsigned i = 0; i < below; ++i) g_hvs.wr32(base + 4 * i, plane.words[i]);
+        } else if (show == Show::desktop) {
+            const hvs::Desktop desktop(d.hvs_primary, d.scan_layout, d.fb.width, d.fb.height, d.port, filter,
+                                       d.desktop_area);
+            below = desktop.size;
+            for (unsigned i = 0; i < below; ++i) g_hvs.wr32(base + 4 * i, desktop.words[i]);
+        }
 
         auto &storage = d.cursor_storage;
         if (upload) {
@@ -419,7 +455,7 @@ void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
         storage.images[(slot - slot_a) / kListWords] = storage.current;
         const auto address = d.cursor_memory.phys + storage.current * cursor::bank_bytes;
         const cursor::Plane pointer(d.pointer, d.fb.width, d.fb.height, address, d.hvs_primary[0], d.port, filter);
-        const uint32_t overlay = base + 4 * desktop.size;
+        const uint32_t overlay = base + 4 * below;
         for (unsigned i = 0; i < pointer.size; ++i) g_hvs.wr32(overlay + 4 * i, pointer.words[i]);
         g_hvs.wr32(overlay + 4 * pointer.size, hvs::end);
     }
@@ -429,6 +465,12 @@ void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
      * SCALER6_DISPX_DL is the read-only hardware-latched LACT status! */
     g_hvs.wr32(hvs_lptrs_reg(d.hvs_ch), slot & 0xfffu);
     d.hvs_active_slot = slot;
+}
+
+// The desktop takes its place again with the next list. The pictures go back when no list needs them.
+void film_ended_locked() noexcept {
+    g_film.windows.current = film::Windows::none;
+    g_film.client = nullptr;
 }
 
 // Cursor swaps can precede publication of the second display.
@@ -532,6 +574,7 @@ void commit_planes_locked(DisplayState &d, bool upload = false) noexcept {
     if (again) {
         /* hot-plug re-init: same cursor buffer and image, new channel / primary plane */
         if (d.fb_lock) kpi_IOLockLock(d.fb_lock);
+        if (!d.secondary && g_film.layers.forget()) film_ended_locked();
         d.hvs_cursor_ready = true;
         commit_planes_locked(d);
         if (d.fb_lock) kpi_IOLockUnlock(d.fb_lock);
@@ -601,6 +644,7 @@ struct MfbUcState {
     uint32_t last_surface_id[4];
     uint32_t block_log_count;
     uint32_t told; /* the connection state this client knows, plus 1; 0: none yet */
+    uint32_t film_ticket; /* a swap whose film picture is not on the screen yet */
 };
 
 inline constexpr uint32_t kUcStateOffset = 0x180u;
@@ -608,6 +652,16 @@ static_assert(kUcStateOffset + sizeof(MfbUcState) <= kUcInstanceSize, "MfbUcStat
 
 inline MfbUcState *uc_state(void *self) noexcept {
     return reinterpret_cast<MfbUcState *>(static_cast<uint8_t *>(self) + kUcStateOffset);
+}
+
+// Which lists the hardware uses: the one on the screen and the one that comes next. The first says nothing
+// while the output is off. fb_lock.
+struct ListsInUse { unsigned live, armed; };
+ListsInUse film_lists_locked(const DisplayState &d) noexcept {
+    const auto index = [](uint32_t at) { at &= 0xfffu; return at < list_base(false) ? ~0u : (at - list_base(false)) / kListWords; };
+    const bool running = g_hvs.rd32(hvs_status_reg(d.hvs_ch)) >> 13 & 3u;
+    const uint32_t live = g_hvs.rd32(hvs_dl_reg(d.hvs_ch)), armed = g_hvs.rd32(hvs_lptrs_reg(d.hvs_ch));
+    return {running ? index(live) : ~0u, index(armed)};
 }
 
 /* Notification ports and hot-plug callouts of the IOMobileFramebuffer user clients
@@ -639,6 +693,64 @@ void send_vsync(DisplayState &d, uint64_t ts_ticks, uint64_t vbl_seq) noexcept {
     kpi_IOLockUnlock(g_notify_lock);
 }
 
+// Gives every picture back that no list needs, with g_film.lock held. macOS may write a picture again as soon as
+// its use count falls.
+void give_back_pictures_locked() noexcept {
+    auto &d = g_primary;
+    auto &w = g_film.windows;
+    if (w.empty() || !d.fb_lock) return;
+    bool done[film::Windows::count]{};
+    kpi_IOLockLock(d.fb_lock);
+    const auto lists = film_lists_locked(d);
+    for (unsigned i = 0; i < w.count; ++i) done[i] = w.held[i] && !w.needed(i, lists.live, lists.armed);
+    kpi_IOLockUnlock(d.fb_lock);
+    for (unsigned i = 0; i < w.count; ++i) {
+        if (!done[i]) continue;
+        auto &picture = g_film.pictures[i];
+        iommu::unmap(i);
+        kpi_IOGeneralMemoryDescriptor_complete(picture.memory, kIODirectionOut);
+        kpi_IOSurface_decrement_use_count(picture.surface);
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(picture.surface));
+        picture = {};
+        w.held[i] = false;
+    }
+    if (w.empty()) iommu::off();
+}
+
+void sync_vsync_irq_mask_locked() noexcept;
+
+// Keeps the interrupt at the end of a frame on for as long as pictures wait for it.
+void watch_pictures() noexcept {
+    const uint32_t held = !g_film.windows.empty();
+    if (__atomic_exchange_n(&g_film.held, held, __ATOMIC_ACQ_REL) == held || !g_notify_lock) return;
+    kpi_IOLockLock(g_notify_lock);
+    sync_vsync_irq_mask_locked();
+    kpi_IOLockUnlock(g_notify_lock);
+}
+
+void give_back_pictures() noexcept {
+    if (!g_film.lock || !__atomic_load_n(&g_film.held, __ATOMIC_ACQUIRE)) return;
+    kpi_IOLockLock(g_film.lock);
+    give_back_pictures_locked();
+    watch_pictures();
+    kpi_IOLockUnlock(g_film.lock);
+}
+
+// A swap with a film picture has finished once the picture is on the screen, or never will be.
+void finish_film_swap(MfbUcState &st) noexcept {
+    if (!st.film_ticket) return;
+    auto &d = g_primary;
+    kpi_IOLockLock(d.fb_lock);
+    const auto &w = g_film.windows;
+    const auto lists = film_lists_locked(d);
+    const bool waits = g_film.client == &st && w.current != w.none && d.hvs_cursor_ready && !d.blocked() &&
+                       lists.live != ~0u && (lists.live >= 3 || w.lists[lists.live] != w.current);
+    kpi_IOLockUnlock(d.fb_lock);
+    if (waits) return;
+    st.swaps.complete(st.film_ticket);
+    st.film_ticket = 0;
+}
+
 void vsync_notify_thread(void *) {
     uint64_t last_pri = __atomic_load_n(&g_primary.vbl_seq, __ATOMIC_ACQUIRE);
     uint64_t last_sec = __atomic_load_n(&g_secondary.vbl_seq, __ATOMIC_ACQUIRE);
@@ -648,6 +760,7 @@ void vsync_notify_thread(void *) {
         if (cur_pri != last_pri) {
             last_pri = cur_pri;
             send_vsync(g_primary, __atomic_load_n(&g_primary.vbl_ts_ticks, __ATOMIC_ACQUIRE), cur_pri);
+            give_back_pictures();
         }
         if (cur_sec != last_sec) {
             last_sec = cur_sec;
@@ -675,6 +788,7 @@ void sync_vsync_irq_mask_locked() noexcept {
             mask |= hvs_eof_bit(disp->hvs_ch);
         }
     });
+    if (__atomic_load_n(&g_film.held, __ATOMIC_ACQUIRE)) mask |= hvs_eof_bit(g_primary.hvs_ch);
     const uint32_t prev = __atomic_exchange_n(&g_vsync_eof_mask, mask, __ATOMIC_ACQ_REL);
     if (!g_primary.panel && g_hvs_irq_enabled && prev != mask) {
         const uint32_t added = mask & ~prev;
@@ -996,6 +1110,15 @@ void set_hdr_white(DisplayState &d, uint64_t scale) noexcept {
 /* The caller holds g_swaps_lock. */
 void tints_changed_locked() noexcept { kpi_IOLockWakeup(g_swaps_lock, &g_tints, false); }
 
+/* PectinMetal then keeps films like this one on the GPU. */
+void film_refused(uint32_t sid) noexcept {
+    if (!g_swaps_lock) return;
+    kpi_IOLockLock(g_swaps_lock);
+    g_refused_film = sid;
+    tints_changed_locked();
+    kpi_IOLockUnlock(g_swaps_lock);
+}
+
 /* The desktop and the pointer are converted with one matrix for Night Shift and the color filter, and with the contrast and
  * inversion of Accessibility. The hardware has no matrix that works on linear light. Source `gone`: the client has closed
  * and its colors go with it. */
@@ -1117,10 +1240,11 @@ enum class ModeChange { Runtime, Boot, AdoptStage1, Hotplug };
 // These run once the request is accepted, right before the old output stops.
 // The old picture has another row length and would show as noise at the new size.
 void before_primary_mode() noexcept {
-    hdmi_audio::invalidate_link();
+    hdmi_audio::invalidate_link(g_primary.port);
     if (g_primary.clear_bytes) g_kms_fb0.clear(g_primary.clear_bytes);
 }
 void before_secondary_mode() noexcept {
+    hdmi_audio::invalidate_link(g_secondary.port);
     if (g_secondary.clear_bytes) g_kms_fb1.clear(g_secondary.clear_bytes);
 }
 
@@ -1305,6 +1429,7 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &requested,
 
     if (d.cursor_memory.valid()) {
         load_filter(d); // the first output after a start without a monitor
+        if (!d.secondary && g_film.layers.forget()) film_ended_locked();
         // A power-off refused while nothing was plugged in is still noted here, and macOS never undoes it.
         if (change == ModeChange::Hotplug) d.blanked = false;
         d.hvs_cursor_ready = true;
@@ -1319,6 +1444,7 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &requested,
         sync_vsync_irq_mask_locked();
         kpi_IOLockUnlock(g_notify_lock);
     }
+    if (!d.secondary) give_back_pictures();
 
     free_scan.release();
     free_kms.release();
@@ -1353,8 +1479,9 @@ bool kms_apply_mode(DisplayState &d, const mbox::EdidTiming &requested,
     }
     // A single-display hotplug still has the outgoing EDID here. Its caller
     // reconnects audio only after publishing the newly acquired bytes.
-    if (change == ModeChange::Runtime && !d.secondary && d.has_edid) {
-        hdmi_audio::reconnect_sink(d.port, d.edid_raw, d.edid_len);
+    if (change == ModeChange::Runtime && d.has_edid && __atomic_load_n(&d.digital_out_state, __ATOMIC_ACQUIRE) != 0u &&
+        (d.secondary || !g_addon_holds)) {
+        hdmi_audio::reconnect_sink(d.port, d.edid_raw, d.edid_len, d.edid_mode.monitor_name);
     }
     return true;
 }
@@ -1554,10 +1681,11 @@ IOReturn apply_digital_out_mode(DisplayState &d, uint32_t arg0, uint32_t arg1) n
     /* 3. IOMFBMaxSrcPixels & IOMFBScalingLimits
      * Match real Apple Silicon IOMobileFramebufferShim units: MinScaleFraction=2 (0.5x downscale,
      * unlocking 2x Retina HiDPI scaled modes) and MaxScale=4 (4x upscale), capped at V3D 7.1.7's
-     * 4096px max 2D texture width so every HiDPI canvas stays GPU-accelerated. */
+     * 4096px max 2D texture width so every HiDPI canvas stays GPU-accelerated.
+     * macOS keeps a layer on the GPU if either side is longer than the smaller of the two buffer sizes. */
     if (OSDictionary *max_src = kpi_OSDictionary_withCapacity(6u)) {
         dict_set_u32(max_src, "MaxSrcBufferWidth", 4096u);
-        dict_set_u32(max_src, "MaxSrcBufferHeight", 2560u);
+        dict_set_u32(max_src, "MaxSrcBufferHeight", film::max_width);
         dict_set_u32(max_src, "MaxSrcRectWidth", 4096u);
         dict_set_u32(max_src, "MaxSrcRectTotal", 4096u * 2560u);
         dict_set_u32(max_src, "IOMFBMaxCompressedSizeInBytes", 0u);
@@ -1758,6 +1886,17 @@ bool set_display_blank(DisplayState &d, bool blank) noexcept {
 /* =========================================================================
  * Framebuffer user client virtual methods
  * ========================================================================= */
+// The connection is closed and its lock held, so no other picture can come.
+void forget_film(DisplayState &d, const void *client) noexcept {
+    if (d.secondary || !d.fb_lock) return;
+    kpi_IOLockLock(d.fb_lock);
+    if (g_film.client == client && g_film.layers.forget()) {
+        film_ended_locked();
+        commit_planes_locked(d);
+    }
+    kpi_IOLockUnlock(d.fb_lock);
+}
+
 void mfb_uc_dtor_d1(void *self) noexcept {
     auto *st = uc_state(self);
     auto &d = st->display ? *st->display : g_primary;
@@ -1765,6 +1904,7 @@ void mfb_uc_dtor_d1(void *self) noexcept {
     if (IOLock *lk = st->lock) {
         kpi_IOLockLock(lk);
         st->closed = true;
+        forget_film(d, st);
         if (!st->powered) {
             st->powered = true;
             (void)set_display_blank(d, false);
@@ -1800,6 +1940,7 @@ IOReturn mfb_uc_clientClose(void *self) noexcept {
     if (st->lock) {
         kpi_IOLockLock(st->lock);
         st->closed = true;
+        forget_film(d, st);
         st->swaps.cancel_all();
         /* A client that powered the display off and then exited (or crashed) must not leave
          * HDMI blanked for everyone else. */
@@ -1881,6 +2022,159 @@ static void place_desktop(DisplayState &d, scanout::Rect area) noexcept {
     kpi_IOLockUnlock(d.fb_lock);
 }
 
+static uint32_t surface_format(const MfbUcState &st, uint32_t id) noexcept {
+    auto *root = get_surface_root();
+    auto *surface = root ? kpi_IOSurfaceRoot_lookupSurface(root, id, st.owner) : nullptr;
+    if (!surface) return 0;
+    const uint32_t format = kpi_IOSurface_getPixelFormat(surface);
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(surface));
+    return format;
+}
+
+// The display reads memory, not the CPU's caches.
+static bool write_back(IOMemoryDescriptor *memory, uint64_t bytes) noexcept {
+    for (uint64_t at = 0; at < bytes;) {
+        IOByteCount n = 0;
+        const uint64_t pa = kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(memory, at, &n, 0x800u);
+        if (!pa || !n) return false;
+        if (n > bytes - at) n = bytes - at;
+        const uintptr_t from = kpi_ml_static_ptovirt(pa);
+        for (uintptr_t p = from & ~uintptr_t(63); p < from + n; p += 64) asm volatile("dc cvac, %0" :: "r"(p) : "memory");
+        at += n;
+    }
+    asm volatile("dsb sy" ::: "memory");
+    return true;
+}
+
+static film::Colors film_colors(const IOSurface *surface) noexcept {
+    uint8_t block[film::Colors::block]{};
+    uint64_t size = sizeof block;
+    kpi_IOSurface_getBulkAttachments(surface, block, &size);
+    return film::Colors::read(block);
+}
+
+static void load_film_colors(const film::Picture &picture) noexcept {
+    const auto &colors = film::conversions[g_hvs_d0][picture.bt709][picture.full_range];
+    for (unsigned i = 0; i < colors.count; ++i) g_hvs.wr32(colors.writes[i].offset, colors.writes[i].value);
+}
+
+// Where the planes lie in the picture's memory. 0: not as the display could read them.
+static uint64_t film_planes(IOSurface *surface, IOMemoryDescriptor *memory, film::Picture &picture) noexcept {
+    if (!memory || kpi_IOSurface_getPlaneCount(surface) != 2) return 0;
+    const uint64_t length = kpi_IOMemoryDescriptor_getLength(memory);
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint64_t offset = kpi_IOSurface_getPlaneOffset(surface, i);
+        const uint32_t pitch = kpi_IOSurface_getPlaneBytesPerRow(surface, i), rows = picture.height >> i;
+        if (pitch < picture.width * (picture.ten_bits ? 2u : 1u) || pitch > 0xffffu || ((offset | pitch) & 7u) ||
+            offset >= length || uint64_t(pitch) * rows > length - offset) return 0;
+        picture.planes[i] = offset;
+        picture.pitches[i] = pitch;
+        if (offset + uint64_t(pitch) * rows > bytes) bytes = offset + uint64_t(pitch) * rows;
+    }
+    return bytes;
+}
+
+// Puts a picture into a window of its own and keeps it there, with g_film.lock held.
+static unsigned take_picture(IOSurface *surface, IOMemoryDescriptor *memory, uint64_t bytes) noexcept {
+    auto &w = g_film.windows;
+    const unsigned window = w.free();
+    if (window == w.none || kpi_IOGeneralMemoryDescriptor_prepare(memory, kIODirectionOut) != kIOReturnSuccess) return w.none;
+    if (!iommu::map(window, memory, bytes) || !write_back(memory, bytes)) {
+        iommu::unmap(window);
+        kpi_IOGeneralMemoryDescriptor_complete(memory, kIODirectionOut);
+        if (w.empty()) iommu::off();
+        return w.none;
+    }
+    kpi_OSObject_retain(reinterpret_cast<const OSObject *>(surface));
+    kpi_IOSurface_increment_use_count(surface);
+    g_film.pictures[window] = {surface, memory};
+    w.held[window] = true;
+    return window;
+}
+
+static bool show_film(DisplayState &d, MfbUcState &st, const uint32_t *in, unsigned layer, uint32_t ticket) noexcept {
+    const uint32_t id = in[0x9c / 4 + layer];
+    auto *root = get_surface_root();
+    auto *surface = root ? kpi_IOSurfaceRoot_lookupSurface(root, id, st.owner) : nullptr;
+    if (!surface || !g_film.lock) {
+        if (surface) kpi_OSObject_release(reinterpret_cast<const OSObject *>(surface));
+        return false;
+    }
+    const uint32_t code = kpi_IOSurface_getPixelFormat(surface);
+    const auto format = film::format(code);
+    const auto colors = film_colors(surface);
+    const auto *rect = in + 0xac / 4 + layer * 4;
+    film::Picture picture{kpi_IOSurface_getWidth(surface), kpi_IOSurface_getHeight(surface), format.ten_bits, format.full_range, colors.bt709(),
+                          {int32_t(rect[0]), int32_t(rect[1]), int32_t(rect[2]), int32_t(rect[3])},
+                          film::on_output(scanout::destination(in, layer), d.logical_w, d.logical_h, d.fb.width, d.fb.height)};
+    auto *memory = kpi_IOSurface_getMemoryDescriptor(surface);
+    uint64_t bytes = 0;
+    if (format.shown && colors.shown() && !d.fb.hdr_white && d.hvs_cursor_ready && picture.fits(d.fb.width, d.fb.height))
+        bytes = film_planes(surface, memory, picture);
+
+    kpi_IOLockLock(g_film.lock);
+    give_back_pictures_locked();
+    auto &w = g_film.windows;
+    unsigned window = w.none;
+    const bool full = w.free() == w.none;   // the next picture finds room again
+    if (bytes) {
+        // macOS may show a picture again. It stays where it is, but may have been drawn on.
+        if (w.current != w.none && g_film.pictures[w.current].surface == surface) window = write_back(memory, bytes) ? w.current : w.none;
+        else window = take_picture(surface, memory, bytes);
+    }
+    kpi_IOLockLock(d.fb_lock);
+    const bool shown = window != w.none;
+    if (shown) {
+        for (uint64_t &plane : picture.planes) plane += iommu::address(window);
+        if (g_film.layers.show != film::Layers::Show::film || g_film.picture.full_range != picture.full_range ||
+            g_film.picture.bt709 != picture.bt709)
+            load_film_colors(picture);
+        g_film.picture = picture;
+        w.current = window;
+        g_film.layers.picture(id);
+        g_film.client = &st;
+        commit_planes_locked(d);
+    } else if (g_film.layers.refuse()) {
+        g_film.client = &st;
+        commit_planes_locked(d);
+    }
+    kpi_IOLockUnlock(d.fb_lock);
+    watch_pictures();
+    kpi_IOLockUnlock(g_film.lock);
+    if (shown) st.film_ticket = ticket;
+    else if (!bytes || !full) film_refused(id);
+    if (!shown && g_film.refused_format != code) {
+        g_film.refused_format = code;
+        klog("[pectin:display] film not shown: format 0x%x, %ux%u, output %ux%u\n", code, picture.width, picture.height,
+             d.fb.width, d.fb.height);
+    }
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(surface));
+    return shown;
+}
+
+// True if the film takes the desktop's place in this swap.
+static bool swap_layers(DisplayState &d, MfbUcState &st, const uint32_t *in, uint32_t updates, uint32_t disabled,
+                        const uint32_t (&sids)[4], uint32_t ticket) noexcept {
+    using film::Layers;
+    if (!(updates & 7u) || !d.fb_lock) return false;
+    Layers::Kind now[Layers::count]{};
+    for (unsigned i = 0; i < Layers::count; ++i) {
+        if (!(updates & ~disabled & 1u << i) || !sids[i]) continue;
+        now[i] = film::format(surface_format(st, sids[i])).film ? Layers::Kind::film : Layers::Kind::desktop;
+    }
+    kpi_IOLockLock(d.fb_lock);
+    const bool alone = g_film.layers.swapped(updates, disabled, sids, now);
+    const int layer = g_film.layers.find(Layers::Kind::film);
+    if (!alone && g_film.layers.desktop()) {
+        film_ended_locked();
+        commit_planes_locked(d);
+    }
+    kpi_IOLockUnlock(d.fb_lock);
+    if (alone && st.powered && (updates & 1u << layer)) (void)show_film(d, st, in, unsigned(layer), ticket);
+    return alone;
+}
+
 IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size, uint32_t &ticket) noexcept {
     auto &d = *st->display;
     if (!in || in_size < 0x108u) return kIOReturnBadArgument;
@@ -1902,24 +2196,26 @@ IOReturn handle_swap_submit(MfbUcState *st, const uint32_t *in, uint32_t in_size
         const uint32_t updates    = in[0x14cu / 4u];
         const uint32_t disabled   = in[0x150u / 4u];
         const uint32_t sids[4]    = {in[0x9cu / 4u], in[0xa0u / 4u], in[0xa4u / 4u], in[0xa8u / 4u]};
-        if (routed) {
-            // Only the desktop and the cursor have a hardware plane.
-            for (uint32_t layer = 1u; layer < cursor::layer; ++layer) {
-                if ((updates & ~disabled & (1u << layer)) && sids[layer]) return kIOReturnUnsupported;
-            }
-        }
-        if ((updates & ~disabled & 1u) != 0u && sids[0] != 0u) {
+        const bool film_only = !d.secondary && swap_layers(d, *st, in, updates, disabled, sids, ticket);
+        uint32_t shown = updates & ~disabled;
+        for (uint32_t layer = 0; layer < cursor::layer; ++layer) if (!sids[layer]) shown &= ~(1u << layer);
+        for (uint32_t layer = 0; d.secondary && layer < cursor::layer; ++layer)   // it has no plane for a film
+            if (shown >> layer & 1u && film::format(surface_format(*st, sids[layer])).film) film_refused(sids[layer]);
+        const auto way = film::route(routed, film_only, shown, d.secondary ? film::Layers{} : g_film.layers);
+        // In the two-display way only the desktop, the film and the cursor have a hardware plane.
+        if (way.refused) return kIOReturnUnsupported;
+        if (const unsigned layer = way.layer; way.desktop) {
             if (!d.secondary) {
                 const uint64_t count = (__atomic_load_n(&g_desktop_swap, __ATOMIC_RELAXED) >> 32) + 1u;
-                __atomic_store_n(&g_desktop_swap, count << 32 | sids[0], __ATOMIC_RELEASE);
+                __atomic_store_n(&g_desktop_swap, count << 32 | sids[layer], __ATOMIC_RELEASE);
             }
-            if (d.panel) panel_swap(d, st->owner, sids[0]);
-            place_desktop(d, scanout::destination(in, 0u));
+            if (d.panel) panel_swap(d, st->owner, sids[layer]);
+            place_desktop(d, scanout::destination(in, layer));
         }
         // Commit the hardware cursor plane before any blocking desktop VBlank/GPU wait
         // so cursor movement stays immediate even when a desktop frame waits for scanout.
         if (updates & cursor::mask) submit_cursor(*st, cursor::Update::read(in));
-        if (routed && (updates & 1u) != 0u && (disabled & 1u) == 0u && sids[0] != 0u && st->powered) {
+        if (way.copied && st->powered) {
             // Drop st->lock across the blocking desktop present so other client queries
             // (SwapWait, display properties, close) do not stall behind VBlank/GPU waits.
             // The ticket is already claimed, so externalMethod completes it by number.
@@ -2008,10 +2304,13 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
         }
         case 5u: {  /* SwapSubmit */
             uint32_t ticket = 0u;
+            const uint32_t film = st->film_ticket;
             ret = handle_swap_submit(st, static_cast<const uint32_t *>(args->structureInput),
                                      args->structureInputSize, ticket);
             if (ret == kIOReturnSuccess) {
-                st->swaps.complete(ticket);
+                if (st->film_ticket != film) st->swaps.complete(film); // its picture has been replaced
+                if (st->film_ticket != ticket) st->swaps.complete(ticket);
+                finish_film_swap(*st);
             }
             break;
         }
@@ -2019,7 +2318,7 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
             if (!args->scalarInput || args->scalarInputCount < 2u)
                 ret = kIOReturnBadArgument;
             else
-                ret = st->swaps.ready(args->scalarInput[0], args->scalarInput[1])
+                finish_film_swap(*st), ret = st->swaps.ready(args->scalarInput[0], args->scalarInput[1])
                     ? kIOReturnSuccess : kIOReturnNotReady;
             break;
         }
@@ -2182,9 +2481,7 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
             if (!args->scalarOutput || args->scalarOutputCount < 1u) {
                 ret = kIOReturnBadArgument;
             } else {
-                uint64_t ticks = 0ULL;
-                asm volatile("mrs %0, cntpct_el0" : "=r"(ticks));
-                args->scalarOutput[0] = ticks;
+                args->scalarOutput[0] = kpi_mach_absolute_time();
                 args->scalarOutputCount = 1u;
                 ret = kIOReturnSuccess;
             }
@@ -2262,6 +2559,7 @@ IOReturn mfb_uc_externalMethod(void *self, uint32_t selector, IOExternalMethodAr
             if (!args->scalarOutput || args->scalarOutputCount < 1u) {
                 ret = kIOReturnBadArgument;
             } else {
+                finish_film_swap(*st);
                 if (selector == 92u) st->swaps.cancel_all();
                 args->scalarOutput[0] = st->swaps.accepted;
                 args->scalarOutputCount = 1u;
@@ -2527,6 +2825,7 @@ IOReturn mfb_newUserClient4(void *self, task_t owning_task, void *security_id, u
     set_vslot(g_mfb_uc_vptr, kpi::kSlotUCClientClose, mfb_uc_clientClose);
     set_vslot(g_mfb_uc_vptr, kpi::kSlotUCExternalMethod, mfb_uc_externalMethod);
     g_notify_lock = kpi_IOLockAlloc();
+    g_film.lock = kpi_IOLockAlloc();
     if (g_notify_lock) {
         set_vslot(g_mfb_uc_vptr, kpi::kSlotUCRegisterNotificationPort, mfb_uc_registerNotificationPort);
     }
@@ -3124,11 +3423,14 @@ static bool boot_pair(const mbox::EdidTiming &first, bool copy_console) noexcept
             kpi_OSObject_release(reinterpret_cast<const OSObject *>(fb));
         }
     }
+    if (g_hvs.valid()) hdmi_audio::select_port(g_primary.port, g_hvs.rd32(0) & 0xff);
     /* Share the boot EDID before the hot-plug thread starts owning the DDC bus. */
-    if (!g_primary.blocked() && g_primary.fb_is_firmware && g_primary.has_edid && edid_src[0] == 'd' &&
-        g_hvs.valid() && hdmi_audio::enabled()) {
-        hdmi_audio::capture_boot_sink(ddc_port, g_primary.edid_raw, g_primary.edid_len, g_hvs.rd32(0) & 0xff,
-                                      g_primary.edid_mode.monitor_name);
+    if (!g_primary.blocked() && g_primary.fb_is_firmware && g_primary.has_edid && edid_src[0] == 'd') {
+        hdmi_audio::capture_boot_sink(g_primary.edid_raw, g_primary.edid_len, g_primary.edid_mode.monitor_name);
+    }
+    if (dual_displays_published() && g_secondary.has_edid) {
+        hdmi_audio::reconnect_sink(g_secondary.port, g_secondary.edid_raw, g_secondary.edid_len,
+                                   g_secondary.edid_mode.monitor_name);
     }
     /* From here on the display follows the monitor (HDMI hot-plug). */
     if (g_primary.mfb_instance) {
@@ -3402,6 +3704,7 @@ static ScanoutResult scanout_flip_for_display(DisplayState &d, uintptr_t owner, 
             return ScanoutResult::kOk;
         }
     }
+    if (!d.secondary && g_film.layers.flipped()) film_ended_locked();
     scanout_arm_locked(d, index, layout);
     d.scan_stats.arm();
     if (out_frame) *out_frame = d.scan_arm_frcnt;
@@ -3424,7 +3727,9 @@ static void scanout_release_for_display(DisplayState &d, uintptr_t owner) noexce
         d.scan_owner=0;
     }
     if (d.scan_owner == owner) {
-        const bool placed = d.desktop_area.width != 0;
+        const bool filmed = !d.secondary && g_film.layers.forget();
+        if (filmed) film_ended_locked();
+        const bool placed = d.desktop_area.width != 0 || filmed;
         d.desktop_area = {};
         /* the flipping client is gone: put its last frame into buffer 0 and scan that out again,
          * so every other writer of the firmware framebuffer is visible */
@@ -3925,6 +4230,7 @@ int32_t tint_wait(task_t task, uintptr_t owner, const uint32_t (&given_up)[2], u
     kpi_IOLockLock(g_swaps_lock);
     const auto result = tint::wait(g_tints, given_up, display,
         [=] { return owns_dual_presentation(task, __atomic_load_n(&g_dual_owner, __ATOMIC_ACQUIRE)); },
+        [] { return g_refused_film != 0u; },
         [&](uint32_t i) { return connected(*displays[i]) && !__atomic_load_n(&displays[i]->blanked, __ATOMIC_RELAXED); },
         [&](uint32_t i) {
             const auto &d = *displays[i];
@@ -3942,7 +4248,10 @@ int32_t tint_wait(task_t task, uintptr_t owner, const uint32_t (&given_up)[2], u
             const int woken = kpi_IOLockSleepDeadline(g_swaps_lock, &g_tints, now + delta, abort_safe);
             return woken == kThreadAwakened || woken == kThreadTimedOut;
         });
-    if (result == tint::Wait::found) {
+    if (result == tint::Wait::found && display == tint::film) {
+        sid = g_refused_film;
+        g_refused_film = change = 0u;
+    } else if (result == tint::Wait::found) {
         sid = g_tints.display[display].surface;
         change = g_tints.display[display].change;
     }
@@ -4145,6 +4454,10 @@ void release_dual_presentation(uintptr_t owner) noexcept {
             if (d->fb_lock) {
                 kpi_IOLockLock(d->fb_lock);
                 if (d->scan_owner == owner) d->scan_owner = 0u;
+                if (!d->secondary && g_film.layers.forget()) {
+                    film_ended_locked();
+                    commit_planes_locked(*d);
+                }
                 kpi_IOLockUnlock(d->fb_lock);
             }
             kpi_IOLockUnlock(d->present_lock);
@@ -4206,7 +4519,7 @@ bool hp_probe(hotplug::EdidId &id, uint32_t &port, uint32_t st_out[2]) noexcept 
 }
 
 [[gnu::cold, clang::minsize]] void hp_set_connection(uint64_t state) noexcept {
-    if (state == 0u) hdmi_audio::invalidate_link();
+    if (state == 0u) hdmi_audio::remove_sink(g_primary.port);
     __atomic_store_n(&g_primary.digital_out_state, state, __ATOMIC_RELEASE);
     if (g_primary.mfb_instance) {
         kpi_IORegistryEntry_setPropBool(static_cast<IOService *>(g_primary.mfb_instance), "PectinDisplayConnected", state != 0u);
@@ -4218,7 +4531,7 @@ bool hp_probe(hotplug::EdidId &id, uint32_t &port, uint32_t st_out[2]) noexcept 
 [[gnu::cold, clang::minsize]] bool hold_for_addon() noexcept {
     if (!addon_watching()) return false;
     klog("[pectin:hotplug] no monitor, but an add-on shows the desktop: staying connected\n");
-    hdmi_audio::invalidate_link();
+    hdmi_audio::remove_sink(g_primary.port);
     __atomic_store_n(&g_addon_holds, true, __ATOMIC_RELEASE);
     return true;
 }
@@ -4397,7 +4710,7 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
         kpi_IOSleep(1000u);
     }
     if (realloc) {
-        hdmi_audio::invalidate_link();
+        hdmi_audio::invalidate_link(g_primary.port);
         bool kms_ok = false;
         if (hdmi_kms::is_supported() && mode.timing_count > 0u) {
             if (port_switched && !dual_displays_published()) {
@@ -4528,7 +4841,7 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
     klog("[pectin:hotplug] display %ux%u ready: %u modes (ids %u..), %s, %s\n", g_primary.fb.width, g_primary.fb.height, g_primary.mode_count,
          g_primary.timing_id_base, realloc ? "new firmware framebuffer" : "framebuffer kept",
          rebuild ? "EDID and modes republished" : "same monitor, modes kept");
-    if (g_primary.fb_is_firmware) hdmi_audio::reconnect_sink(port, raw, len);
+    if (g_primary.fb_is_firmware) hdmi_audio::reconnect_sink(port, raw, len, mode.monitor_name);
     /* a callout only when macOS has something to re-read: the state or the modes changed */
     if (rebuild || !was_connected) hp_set_connection(1u);
     return true;
@@ -4598,6 +4911,7 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
             }
             kpi_IOLockUnlock(d.fb_lock);
             publish_mode_properties(d, service);
+            hdmi_audio::reconnect_sink(d.port, raw, len, mode.monitor_name); // The extension lists the sound formats.
             admission.finish();
             send_hotplug(d, 1u);
             return;
@@ -4611,7 +4925,7 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
         hdmi_kms::receiver_detached(d.port);
         __atomic_store_n(&d.digital_out_state, 0u, __ATOMIC_RELEASE);
         kpi_IORegistryEntry_setPropBool(service, "PectinDisplayConnected", false);
-        if (!d.secondary) hdmi_audio::invalidate_link();
+        hdmi_audio::remove_sink(d.port);
         send_hotplug(d, 0u);
         if (event == hotplug::Event::kDisconnect) return;
         if (held) {
@@ -4703,7 +5017,7 @@ enum class ConnectKind : uint8_t { kFresh, kSwap, kFirstEdid };
     publish_mode_properties(d, service);
     __atomic_store_n(&d.digital_out_state, 1u, __ATOMIC_RELEASE);
     kpi_IORegistryEntry_setPropBool(service, "PectinDisplayConnected", true);
-    if (!d.secondary) hdmi_audio::reconnect_sink(d.port, raw, len);
+    hdmi_audio::reconnect_sink(d.port, raw, len, mode.monitor_name);
     if (!d.secondary) g_edid_from_ddc = true;
     monitor.connected(incoming_id);
     admission.finish();

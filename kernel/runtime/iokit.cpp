@@ -2,12 +2,13 @@
 
 /* Darwin ARM64 variadic ABI trampoline:
  *   x0 = fmt, x1 = const uint64_t *args, x2 = count
- * Places args[0..count-1] sequentially at [sp + 0..], 16-byte aligned, then calls kpi_IOLog. */
+ * Places args[0..count-1] sequentially at [sp + 0..], 16-byte aligned, then calls the function. */
 __asm__(
     ".text\n"
+    ".macro darwin_variadic name, function\n"
     ".balign 4\n"
-    ".global pectin_darwin_iolog_tramp\n"
-    "pectin_darwin_iolog_tramp:\n"
+    ".global \\name\n"
+    "\\name:\n"
     "  stp x29, x30, [sp, #-16]!\n"
     "  mov x29, sp\n"
     "  cbz x2, 2f\n"
@@ -23,10 +24,13 @@ __asm__(
     "  cmp x4, x2\n"
     "  b.lo 1b\n"
     "2:\n"
-    "  bl kpi_IOLog\n"
+    "  bl \\function\n"
     "  mov sp, x29\n"
     "  ldp x29, x30, [sp], #16\n"
     "  ret\n"
+    ".endm\n"
+    "darwin_variadic pectin_darwin_iolog_tramp, kpi_IOLog\n"
+    "darwin_variadic pectin_darwin_panic_tramp, kpi_panic\n"
 );
 
 /* Match XNU's exact lock order (OSKext::sKextLock -> OSMetaClass::sStalledClassesLock) around

@@ -3,6 +3,8 @@
 #include "platform.hpp"
 #include "vc_mailbox.hpp"
 #include "boot_device.hpp"
+#include "nvstore_ean.hpp"
+#include "power_plane.hpp"
 
 namespace pectin::rtc {
 namespace {
@@ -25,20 +27,24 @@ unsigned rejected{};
 // or a zero offset, for a reset, and a jump ahead for time that passed. Apple's
 // PL031 driver counts from zero at every boot, so this clock goes on from the
 // last boot by the DA9091 instead, like a Mac's clock that keeps counting across
-// restarts. Both count mach_continuous_time.
-struct Monotonic {
-    uint64_t base_usecs{};
-    uint64_t start{};
-} monotonic{};
+// restarts.
+Monotonic monotonic{};
 bool has_monotonic{};
 int64_t calendar_offset{};
 bool start_unsaved{};
+uint32_t power_on{}; // when macOS wants the board to start, or zero
 SysctlOid seconds_oid{}, usecs_oid{}, offset_oid{};
 
+uint64_t counter() noexcept {
+    uint64_t ticks;
+    __asm__ volatile("isb\nmrs %0, cntvct_el0" : "=r"(ticks));
+    return ticks;
+}
+
 uint64_t monotonic_usecs() noexcept {
-    uint64_t ns = 0;
-    kpi_absolutetime_to_nanoseconds(kpi_mach_continuous_time() - monotonic.start, &ns);
-    return monotonic.base_usecs + ns / 1000u;
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    return monotonic.usecs(counter(), frequency);
 }
 
 void publish_time(IOService *target, Sample value) noexcept {
@@ -158,6 +164,13 @@ void define(SysctlOid &oid, const char *name, int kind, SysctlHandler handler, c
     oid.version = kSysctlOidVersion;
 }
 
+void count_from(uint32_t start, const Sample &time) noexcept {
+    monotonic.start = counter();
+    monotonic.base_usecs = (time.seconds() - start) * offset::kUsecPerSec;
+    calendar_offset = static_cast<int64_t>(start * offset::kUsecPerSec);
+    klog("[pectin:rtc] monotonic clock counts from %u\n", start);
+}
+
 // Takes the monotonic clock over from Apple's PL031 driver. Apple's virtual
 // platform clock offers the offset itself, and then it stays in charge. Like
 // in Apple's driver any user may write the offset: timed does not run as root.
@@ -173,13 +186,10 @@ void register_calendar() noexcept {
     }
     // Read again: attaching the driver took time since the first sample.
     const auto time = clock.sample();
-    monotonic.start = kpi_mach_continuous_time();
     if (time.valid()) {
-        const uint32_t start = clock.start(time);
-        monotonic.base_usecs = (time.seconds() - start) * offset::kUsecPerSec;
-        calendar_offset = static_cast<int64_t>(start * offset::kUsecPerSec);
-        klog("[pectin:rtc] monotonic clock counts from %u\n", start);
+        count_from(clock.start(time), time);
     } else {
+        monotonic.start = counter();
         monotonic.base_usecs = current;
     }
     has_monotonic = true;
@@ -198,8 +208,51 @@ void register_calendar() noexcept {
     kpi_sysctl_register_oid(&offset_oid);
 }
 
-// Does nothing, as in Apple's virtual platform clock: macOS sets no alarm time
-// here, and the register holds the clock's start.
+// powerd passes the next start scheduled with pmset or by an app whenever it changes.
+IOReturn schedule(OSObject *, const OSSymbol *, OSObject *value, uintptr_t) noexcept {
+    if (!value || !kpi_OSMetaClassBase_metaCast(value, "OSData")) return kIOReturnBadArgument;
+    const auto *data = reinterpret_cast<const OSData *>(value);
+    PowerDate date{};
+    if (kpi_OSData_getLength(data) < sizeof date) return kIOReturnBadArgument;
+    mem_copy(&date, kpi_OSData_getBytesNoCopy(data), sizeof date);
+    platform::ScopedIoLock guard(write_lock);
+    power_on = date.epoch();
+    return kIOReturnSuccess;
+}
+
+bool park(const Parked &parked) noexcept {
+    return nvstore::write_note(&parked, sizeof parked);
+}
+
+// Sets the alarm only when the board turns off.
+// Drives still work here: IOKit stops them after these notifications.
+IOReturn power_changed(void *, void *, uint32_t type, IOService *, void *, unsigned long) noexcept {
+    if (type != power::will_power_off) return kIOReturnSuccess;
+    platform::ScopedIoLock guard(write_lock);
+    if (!power_on) return kIOReturnSuccess;
+    switch (clock.set_alarm(power_on, calendar_offset, park)) {
+    case Alarm::set: klog("[pectin:rtc] the board starts at %u\n", power_on); break;
+    case Alarm::past: klog("[pectin:rtc] no scheduled start: %u has passed\n", power_on); break;
+    case Alarm::unsaved:
+        klog("[pectin:rtc] no scheduled start: the clock's start could not be saved on the startup drive\n");
+        break;
+    case Alarm::failed: klog("[pectin:rtc] no scheduled start: the firmware did not set the alarm\n"); break;
+    }
+    return kIOReturnSuccess;
+}
+
+void register_schedule(IOService *clock_service) noexcept {
+    static const OSSymbol *settings[2]{};
+    static OSObject *handle{};
+    auto *root = kpi_IOService_getPMRootDomain();
+    settings[0] = kpi_OSSymbol_withCString("PowerByCalendarDate");
+    if (!root || !settings[0] || !kpi_registerPrioritySleepWakeInterest(power_changed, clock_service, nullptr) ||
+        kpi_IOPMrootDomain_registerPMSettingController(root, settings, schedule,
+                                                       reinterpret_cast<OSObject *>(clock_service), 0, &handle))
+        klog("[pectin:rtc] scheduled starts not offered\n");
+}
+
+// Does nothing: macOS sets no alarm time here.
 void alarm(void *, IOOptionBits) noexcept {}
 
 // Use the shared kernel interface layer for the five IORTC methods.
@@ -287,8 +340,19 @@ bool register_rtc() noexcept {
     format_battery_summary(initial.battery, status, sizeof status);
     klog("[pectin:rtc] DA9091 clock %u seconds, %s\n", initial.time.seconds(), status);
     register_calendar();
+    if (has_monotonic) register_schedule(instance);
     if (initial.time.valid()) kpi_clock_initialize_calendar();
     return true;
+}
+
+void resume_start() noexcept {
+    if (!has_monotonic || !clock.holds_alarm()) return;
+    Parked parked{};
+    const bool readable = nvstore::read_note(&parked, sizeof parked);
+    platform::ScopedIoLock guard(write_lock);
+    const auto time = clock.sample();
+    if (const uint32_t start = readable ? clock.end_alarm(time, parked) : 0) count_from(start, time);
+    else klog("[pectin:rtc] the clock holds an alarm, and no start is saved for it\n");
 }
 
 } // namespace pectin::rtc

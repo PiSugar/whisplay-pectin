@@ -52,6 +52,7 @@ namespace {
 // Most cases are about the packet and the link, so they play 16-bit stereo.
 bool start(uint32_t hz) { return start(StreamFormat{hz, 2, 16}); }
 constexpr LpcmRates kEverything{{{0x7f, 0x7f, 0x7f}, {0x7f, 0x7f, 0x7f}, {0x7f, 0x7f, 0x7f}}};
+constexpr uint32_t kHotplug = 0x1c8; // The driver must not depend on it.
 constexpr uint64_t expected_dma_base = 0x1000010a00ULL;
 static_assert(hdmi_dma::registers.address == expected_dma_base);
 enum class Event {
@@ -72,11 +73,13 @@ struct Trial {
     bool refuse_active{};
 } trial{};
 
+IOLock sink_lock; // Not the lock of the registers
+
 void signal(Event event) {
     if (trial.change != event || ++trial.hits != trial.occurrence) return;
     trial.changed = true;
-    invalidate_link();
-    if (trial.reconnect) reconnect_sink(g_sink_port, g_boot_edid, g_boot_edid_length);
+    invalidate_link(g_sink_port);
+    if (trial.reconnect) reconnect_sink(g_sink_port, g_boot_edid, g_boot_edid_length, "Test");
     assert(!same_stream_link());
 }
 
@@ -94,12 +97,15 @@ void prepare_case(unsigned port, unsigned chip, bool armed) {
     regs[h.hdmi.base + kHorizontalA] = 88u << 16 | 1920; // 1080p at 60 Hz
     regs[h.hdmi.base + kHorizontalB] = 148u << 16 | 44;
     for (unsigned i = 0; i < 9; ++i) regs[h.packet.base + kAudioSlotOffset + 4*i] = 123 + i;
-    g_sink_state = kSinkReady;
+    g_sink_state = port << kSinkPortShift | kSinkReady;
+    g_connection = ++g_connections;
     g_boot_edid_length = 128;
     g_sink_port = port;
     g_hvs_version = chip;
+    g_sink_lock = &sink_lock;
+    g_waiting.length = 0;
     g_sink_rates = kEverything;
-    g_owned = g_ungated = g_dma_stuck = false;
+    g_owned = g_ungated = g_dma_stuck = g_mai_ours[0] = g_mai_ours[1] = false;
     g_packet_return = {};
     g_enable_only = g_armed = g_quiesced = false;
     trial = {};
@@ -305,7 +311,7 @@ void check_surround() {
     assert(offered_rates(rates) && rates == (LpcmRates{{{0x7f, 0x7f, 0x7f}}}));
     assert(!start(StreamFormat{48000, 8, 24}) && !trial.other_writes && !g_owned);
     assert(start(StreamFormat{192000, 2, 24}) && stop());
-    regs[g_hdmi.base + kHotplug] = 0;
+    regs[g_hdmi.base + kScheduler] = 0;
     assert(!offered_rates(rates));
 
     // Only formats that the monitor lists.
@@ -316,14 +322,190 @@ void check_surround() {
     assert(start(StreamFormat{48000, 6, 16}) && stop());
 
     set_sink_callback(count_sink_change, nullptr);
-    reconnect_sink(0, g_boot_edid, g_boot_edid_length);
+    reconnect_sink(0, g_boot_edid, g_boot_edid_length, "Test");
     assert(g_sink_changes == 0);
-    invalidate_link();
+    invalidate_link(g_sink_port);
     assert(g_sink_changes == 0);
-    reconnect_sink(0, g_boot_edid, g_boot_edid_length);
+    reconnect_sink(0, g_boot_edid, g_boot_edid_length, "Test");
     assert(g_sink_changes == 1);
     set_sink_callback(nullptr, nullptr);
     std::puts("PASS stereo, 5.1 and 7.1 at 16, 20 and 24 bits, and modes without room for them");
+}
+}
+
+namespace {
+void checksum(uint8_t (&edid)[256]) {
+    for (unsigned block : {0, 128}) {
+        uint8_t sum = 0;
+        for (unsigned i = 0; i < 127; ++i) sum += edid[block + i];
+        edid[block + 127] = static_cast<uint8_t>(-sum);
+    }
+}
+
+// Monitors come and go on both ports. Nothing touches the registers of a port without one that takes sound.
+void check_connections() {
+    uint8_t silent[256]{};
+    for (unsigned i = 1; i < 7; ++i) silent[i] = 0xff;
+    silent[126] = 1;
+    silent[128] = 2, silent[129] = 3, silent[130] = 8;
+    silent[132] = 0x83, silent[133] = 1; // A speaker layout, but no formats
+    uint8_t sound[256], other[256];
+    std::memcpy(sound, silent, sizeof sound);
+    sound[130] = 12;
+    sound[132] = 0x23, sound[133] = 0x09, sound[134] = 0x04, sound[135] = 0x01; // 16-bit stereo at 48 kHz
+    sound[136] = 0x83, sound[137] = 1, sound[138] = sound[139] = 0;
+    std::memcpy(other, sound, sizeof other);
+    other[12] = 1; // Another serial number
+    checksum(silent), checksum(sound), checksum(other);
+    const auto changed = [](auto &&step) {
+        g_sink_changes = 0;
+        step();
+        return g_sink_changes;
+    };
+    const auto plays = [](unsigned port) {
+        trial = {};
+        LpcmRates rates;
+        return prepare() && g_sink_port == port && link_ok() && offered_rates(rates) &&
+               rates == LpcmRates{{{0x04, 0, 0}}} && start(48000) && stop();
+    };
+    for (unsigned port : {0, 1}) {
+        prepare_case(port ^ 1, 0x54, false);
+        const auto unplugged = regs;
+        prepare_case(port, 0x54, false);
+        regs.insert(unplugged.begin(), unplugged.end());
+        for (unsigned p : {0, 1}) regs[kDvpClock + kDvpGateReg] |= kPorts[p].clock_gate;
+        // As after a start without a monitor. The display driver then assumes HDMI0.
+        g_sink_state = g_connection = 0;
+        g_boot_edid_length = 0;
+        g_sink_port = 0;
+        set_sink_callback(count_sink_change, nullptr);
+        trial.changed = true; // Counts any access except to the DMA channel.
+        LpcmRates rates;
+        assert(!connected_sink() && !link_ok() && !offered_rates(rates) && !start(48000));
+        assert(changed([&] { reconnect_sink(port, silent, sizeof silent, "Silent"); }) == 0);
+        assert(!connected_sink() && !link_ok() && !start(48000) && !trial.stale);
+
+        trial = {};
+        assert(changed([&] { reconnect_sink(port, sound, sizeof sound, "First"); }) == 1);
+        const uint32_t first = connected_sink();
+        assert(first && std::string(sink_name()) == "First" && plays(port));
+
+        // Another video mode on the same monitor
+        invalidate_link(g_sink_port);
+        assert(connected_sink() == first && !link_ok());
+        assert(changed([&] { reconnect_sink(port, sound, sizeof sound, "First"); }) == 1);
+        assert(connected_sink() == first && plays(port));
+        assert(changed([&] { reconnect_sink(port, sound, sizeof sound, "First"); }) == 0);
+
+        // Unplugged, and the same monitor again
+        assert(changed([] { remove_sink(g_sink_port); }) == 1 && !connected_sink() && !link_ok());
+        assert(changed([] { remove_sink(g_sink_port); }) == 0);
+        reconnect_sink(port, sound, sizeof sound, "First");
+        const uint32_t second = connected_sink();
+        assert(second && second != first && plays(port));
+
+        // Another monitor, one without sound, and one on the other port
+        reconnect_sink(port, other, sizeof other, "");
+        assert(connected_sink() != second && std::string(sink_name()) == "HDMI" && plays(port));
+        assert(changed([&] { reconnect_sink(port, silent, sizeof silent, "Silent"); }) == 1 && !connected_sink());
+        reconnect_sink(port, sound, sizeof sound, "First");
+        assert(plays(port));
+        const uint32_t third = connected_sink();
+        remove_sink(port);
+        reconnect_sink(port ^ 1, sound, sizeof sound, "First");
+        assert(connected_sink() && connected_sink() != third);
+        assert(!link_ok() && !start(48000)); // Not before the registers are those of the new port
+        assert(plays(port ^ 1));
+
+        // Pulled while an app plays, then the other port, and back. The first sound unit still runs.
+        remove_sink(port ^ 1);
+        reconnect_sink(port, sound, sizeof sound, "First");
+        assert(plays(port));
+        trial = {};
+        assert(start(48000));
+        remove_sink(g_sink_port);
+        assert(stop_transport());
+        reconnect_sink(port ^ 1, sound, sizeof sound, "First");
+        assert(plays(port ^ 1));
+        regs[kPorts[port].hdmi + kPacketConfig] = kPacketEnable | 4u; // As the mode setter leaves it
+        remove_sink(port ^ 1);
+        reconnect_sink(port, sound, sizeof sound, "First");
+        assert(plays(port));
+
+        // Two monitors. The output stays with the first one until that one goes.
+        const uint32_t kept = connected_sink();
+        assert(changed([&] { reconnect_sink(port ^ 1, other, sizeof other, "Second"); }) == 0);
+        assert(changed([&] { invalidate_link(port ^ 1); }) == 0);
+        assert(changed([&] { reconnect_sink(port ^ 1, other, sizeof other, "Second"); }) == 0);
+        assert(connected_sink() == kept && std::string(sink_name()) == "First" && plays(port));
+        assert(changed([&] { remove_sink(port); }) == 1);
+        const uint32_t moved = connected_sink();
+        assert(moved && moved != kept && std::string(sink_name()) == "Second" && !link_ok() && plays(port ^ 1));
+        // The first one comes back, and leaves again. Nothing changes.
+        assert(changed([&] { reconnect_sink(port, sound, sizeof sound, "First"); }) == 0);
+        assert(changed([&] { remove_sink(port); }) == 0 && connected_sink() == moved && plays(port ^ 1));
+        assert(changed([&] { remove_sink(port ^ 1); }) == 1 && !connected_sink());
+        // A second monitor without sound never gets it, nor one in the middle of a new video mode.
+        reconnect_sink(port, sound, sizeof sound, "First");
+        reconnect_sink(port ^ 1, silent, sizeof silent, "Silent");
+        assert(changed([&] { remove_sink(port); }) == 1 && !connected_sink());
+        reconnect_sink(port, sound, sizeof sound, "First");
+        reconnect_sink(port ^ 1, other, sizeof other, "Second");
+        invalidate_link(port ^ 1);
+        assert(changed([&] { remove_sink(port); }) == 1 && !connected_sink());
+        assert(changed([&] { reconnect_sink(port ^ 1, other, sizeof other, "Second"); }) == 1 && plays(port ^ 1));
+        // A monitor without sound takes the place of the first one, which gives way to the second.
+        remove_sink(port ^ 1);
+        reconnect_sink(port, sound, sizeof sound, "First");
+        reconnect_sink(port ^ 1, other, sizeof other, "Second");
+        assert(changed([&] { reconnect_sink(port, silent, sizeof silent, "Silent"); }) == 1);
+        assert(std::string(sink_name()) == "Second" && plays(port ^ 1));
+        remove_sink(port ^ 1);
+        reconnect_sink(port, sound, sizeof sound, "First");
+        assert(plays(port));
+        set_sink_callback(nullptr, nullptr);
+
+        // A link without packets, as for DVI, carries no sound.
+        regs[g_hdmi.base + kPacketConfig] &= ~kPacketEnable;
+        assert(!link_ok());
+    }
+    // Without known display hardware there is no output.
+    g_hvs_version = 0;
+    g_sink_state = g_connection = 0;
+    reconnect_sink(1, sound, sizeof sound, "First");
+    assert(!prepare() && !connected_sink() && g_sink_state == 0);
+    std::puts("PASS monitors that come and go on both ports");
+}
+}
+
+namespace {
+// The cable goes while an app plays, and the same monitor comes back. The display driver has found
+// it over DDC and set its mode, so the hot-plug bit does not matter. It can stay low.
+void check_same_monitor_returns() {
+    for (unsigned port : {0, 1}) for (unsigned chip : {0x53, 0x54}) for (uint32_t hotplug : {1u, 0u}) {
+        prepare_case(port, chip, false);
+        assert(link_ok() && start(48000));
+        regs[g_hdmi.base + kHotplug] = 0;
+        assert(link_ok() && link_clock_unchanged());
+        invalidate_link(g_sink_port);
+        assert(!link_ok() && !link_clock_unchanged() && stop_transport());
+        assert(regs[g_mai.base + kMaiCtl] & kMaiEnable); // Out of reach without a link.
+        assert(!start(48000));
+        regs[g_hdmi.base + kPacketConfig] = kPacketEnable | 4u; // As the mode setter leaves it.
+        regs[g_hdmi.base + kHotplug] = hotplug;
+        reconnect_sink(port, g_boot_edid, g_boot_edid_length, "Test");
+        trial = {};
+        LpcmRates rates;
+        assert(link_ok() && offered_rates(rates) && rates == kEverything);
+        assert(start(48000) && trial.starts == 1 && link_clock_unchanged());
+        assert(stop() && !(regs[g_mai.base + kMaiCtl] & kMaiEnable));
+
+        // A sound unit that something else runs stays untouched.
+        regs[g_mai.base + kMaiCtl] = kMaiEnable;
+        trial = {};
+        assert(!start(48000) && !trial.starts && regs[g_mai.base + kMaiCtl] == kMaiEnable);
+    }
+    std::puts("PASS the same monitor again after a cable pulled during playback");
 }
 }
 
@@ -336,6 +518,8 @@ int main() {
     lock_available = true;
     check_pcm_ring();
     check_surround();
+    check_connections();
+    check_same_monitor_returns();
     unsigned cases = 0;
     for (unsigned port : {0, 1}) for (unsigned chip : {0x53, 0x54})
     for (bool armed : {false, true}) for (auto rate : kPcmRates) {
@@ -353,9 +537,9 @@ int main() {
                 assert(!regs[expected_dma_base + kDmaCb]);
                 ++cases;
             };
-            // Disconnect after each presence or transmitter read. Even an
+            // Disconnect after each link or transmitter read. Even an
             // immediate reconnect to the same EDID must invalidate this start.
-            for (unsigned word = 1; word <= 10; ++word) {
+            for (unsigned word = 1; word <= 9; ++word) {
                 change(false, Event::fault, word);
                 assert(trial.hits == word && !trial.words && !trial.resets);
             }
@@ -410,20 +594,16 @@ int main() {
                 assert(!g_owned && g_dma_stuck == bool(failure) && g_buffer.valid());
                 assert(bool(regs[expected_dma_base + kDmaCb]) == trial.stuck);
                 // A failed DMA cleanup blocks retry even if MAI has since become idle.
-                // A retained MAI enable also prevents a new start on a healthy channel.
-                if (!reconnect) reconnect_sink(port, g_boot_edid, g_boot_edid_length);
+                // On a healthy channel, the next start resets the MAI that this one left on.
+                if (!reconnect) reconnect_sink(port, g_boot_edid, g_boot_edid_length, "Test");
                 if (failure) regs[g_mai.base + kMaiCtl] = 0;
                 trial = {};
-                assert(!start(rate.hz) && !trial.starts && !trial.resets && !trial.words);
-                if (!failure) {
-                    // Simulate the interface returning to idle, with no reset by the old stream.
-                    regs[g_mai.base + kMaiCtl] = 0;
-                    assert(start(rate.hz) && trial.starts == 1 && stop());
-                }
+                if (failure) assert(!start(rate.hz) && !trial.starts && !trial.resets && !trial.words);
+                else assert(start(rate.hz) && trial.starts == 1 && stop());
                 ++cases;
             }
-            // Eight DMA reads, two presence reads and five MAI/packet reads.
-            for (unsigned step = 1; step <= 15; ++step) {
+            // Eight DMA reads, one link read and five MAI/packet reads.
+            for (unsigned step = 1; step <= 14; ++step) {
                 init();
                 assert(start(rate.hz));
                 trial = {Event::fault, step, reconnect};
@@ -437,9 +617,9 @@ int main() {
         for (bool active : {false, true}) {
             init();
             assert(start(rate.hz));
-            trial = {Event::fault, 16, false};
+            trial = {Event::fault, 15, false};
             log_transport_state(active);
-            assert(!trial.changed && trial.hits == (active ? 15u : 8u));
+            assert(!trial.changed && trial.hits == (active ? 14u : 8u));
             assert(log_line[0] == log_line[1]);
             assert(log_line[0].find(active ? "fault MAI_CTL=" : "DMA10 fault") != std::string::npos);
             trial = {};
@@ -502,8 +682,8 @@ int main() {
             trial = {};
             assert(!stop_transport() && !trial.other_writes && trial.resets == 1);
             assert(!stop() && !start(rate.hz) && !trial.other_writes);
-            invalidate_link();
-            reconnect_sink(port, g_boot_edid, g_boot_edid_length);
+            invalidate_link(g_sink_port);
+            reconnect_sink(port, g_boot_edid, g_boot_edid_length, "Test");
             assert(stop() && !trial.other_writes && !g_packet_return.pending());
             ++cases;
 
@@ -512,7 +692,7 @@ int main() {
             trial.clock_on_read = word + 9;
             assert(!start(rate.hz) && !trial.words && !trial.starts && !trial.arms);
             assert(g_packet_return.pending() == armed);
-            invalidate_link();
+            invalidate_link(g_sink_port);
             assert(stop() && !g_packet_return.pending());
             ++cases;
         }
@@ -526,7 +706,7 @@ int main() {
             trial = {};
             assert(!stop_transport() && !trial.other_writes && g_packet_return.pending());
             assert(!start(rate.hz) && !trial.other_writes && !trial.starts);
-            invalidate_link();
+            invalidate_link(g_sink_port);
             assert(stop() && !trial.other_writes && !g_packet_return.pending());
             ++cases;
         }
@@ -535,7 +715,7 @@ int main() {
             trial.change_on_poll = poll;
             assert(!start(rate.hz) && !trial.words && !trial.arms && !trial.starts);
             assert(g_packet_return.pending() == (poll == 2 || armed));
-            invalidate_link();
+            invalidate_link(g_sink_port);
             assert(stop() && !g_packet_return.pending());
             ++cases;
         }
@@ -548,7 +728,7 @@ int main() {
             assert(!trial.arms && !trial.starts && g_packet_return.pending());
             trial = {};
             assert(!start(rate.hz) && !trial.other_writes);
-            invalidate_link();
+            invalidate_link(g_sink_port);
             assert(stop() && !trial.other_writes);
             ++cases;
         }
@@ -565,7 +745,7 @@ int main() {
         trial.drop_config = 1;
         assert(!stop_transport() && !trial.words && !g_quiesced && g_packet_return.pending());
         assert(!start(rate.hz) && trial.configs == 1 && trial.resets == 1);
-        invalidate_link();
+        invalidate_link(g_sink_port);
         assert(stop() && !g_packet_return.pending());
         ++cases;
 
@@ -598,7 +778,7 @@ int main() {
         trial = {};
         trial.change_on_poll = 1;
         assert(!stop() && !trial.words && !trial.arms);
-        invalidate_link();
+        invalidate_link(g_sink_port);
         assert(stop() && !trial.words);
         ++cases;
 
@@ -626,18 +806,18 @@ int main() {
         }
         ++cases;
 
-        for (auto reg : {kHotplug, kScheduler}) {
+        {
             init();
             assert(start(rate.hz));
-            const auto saved = regs[g_hdmi.base + reg];
-            regs[g_hdmi.base + reg] = 0;
-            assert(!stop_transport() && !g_quiesced);
-            regs[g_hdmi.base + reg] = saved;
+            const auto saved = regs[g_hdmi.base + kScheduler];
+            regs[g_hdmi.base + kScheduler] = 0;
+            assert(stop_transport() && !g_quiesced && g_packet_return.pending());
+            regs[g_hdmi.base + kScheduler] = saved;
             regs[g_packet.base + kAudioSlotOffset] ^= 1;
             const auto changed = regs;
             trial = {};
             assert(!stop() && !start(rate.hz) && !trial.words && !trial.resets && regs == changed);
-            invalidate_link();
+            invalidate_link(g_sink_port);
             assert(stop() && regs == changed);
             ++cases;
         }
@@ -678,7 +858,7 @@ int main() {
             trial = {};
             assert(!stop() && !start(rate.hz) && g_packet_return.pending());
             assert(!trial.words && !trial.resets && !trial.starts && regs == snapshot);
-            invalidate_link();
+            invalidate_link(g_sink_port);
             assert(stop() && !g_packet_return.pending() && regs == snapshot);
             ++cases;
         }
@@ -723,8 +903,8 @@ int main() {
             trial = {};
             trial.busy = 100;
             assert(!stop() && g_packet_return.pending());
-            invalidate_link();
-            if (reconnect) reconnect_sink(port, g_boot_edid, g_boot_edid_length);
+            invalidate_link(g_sink_port);
+            if (reconnect) reconnect_sink(port, g_boot_edid, g_boot_edid_length, "Test");
             const auto snapshot = regs;
             trial = {};
             trial.changed = true;

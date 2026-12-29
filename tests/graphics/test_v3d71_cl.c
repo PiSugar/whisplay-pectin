@@ -19,11 +19,13 @@
 
 #include "broadcom/common/v3d_device_info.h"
 #include "broadcom/common/v3d_tiling.h"
+#include "broadcom/compiler/v3d_compiler.h"
 #include "pipe/p_state.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "texel_fetch.h"
+#include "attr_records.h"
 
 static int failures;
 #define CHECK(cond, ...)                                                    \
@@ -95,6 +97,50 @@ make_vs_psiz(struct mf_device *dev, bool layer)
    out_ps->data.location = VARYING_SLOT_PSIZ;
    nir_store_var(&b, out_ps, nir_imm_float(&b, 7.0f), 0x1);
    return s;
+}
+
+/* VS with four float2 attributes that reads only those in 'read', and the built-ins asked for. The position is the
+ * first of them, or with 'all' the sum of all. The others go into the varying. */
+static nir_shader *
+make_vs_reads(struct mf_device *dev, unsigned read, bool vid, bool iid, bool all)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, mf_nir_options(dev), "reads_vs");
+   nir_def *pos = nir_imm_vec2(&b, 0.25f, 0.25f), *sum = nir_imm_vec2(&b, 0.5f, 0.5f);
+   bool first = true;
+   for (unsigned i = 0; i < 4; i++) {
+      nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec_type(2), "in");
+      in->data.location = VERT_ATTRIB_GENERIC0 + i;
+      if (!(read & (1u << i)))
+         continue;
+      if (first || all)
+         pos = nir_fadd(&b, pos, nir_load_var(&b, in));
+      else
+         sum = nir_fadd(&b, sum, nir_load_var(&b, in));
+      first = false;
+   }
+   nir_def *x = nir_channel(&b, pos, 0), *y = nir_channel(&b, pos, 1);
+   if (vid)
+      x = nir_fadd(&b, x, nir_u2f32(&b, nir_load_vertex_id(&b)));
+   if (iid)
+      y = nir_fadd(&b, y, nir_u2f32(&b, nir_load_instance_id(&b)));
+   nir_variable *out_pos = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "position");
+   out_pos->data.location = VARYING_SLOT_POS;
+   nir_variable *out_uv = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec_type(2), "v_uv");
+   out_uv->data.location = VARYING_SLOT_VAR0;
+   nir_store_var(&b, out_pos, nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
+   nir_store_var(&b, out_uv, sum, 0x3);
+   return b.shader;
+}
+
+/* FS that reads no varying */
+static nir_shader *
+make_fs_plain(struct mf_device *dev)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, mf_nir_options(dev), "plain_fs");
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, nir_imm_vec4(&b, 1.0f, 0.5f, 0.25f, 1.0f), 0xf);
+   return b.shader;
 }
 
 /* FS: return tex.sample(samp, v_uv) */
@@ -596,6 +642,80 @@ main(int argc, char **argv)
              "%u validation error(s)\n", gst.sampler_min_lod, gst.sampler_max_lod, gst.sampler_aniso ? "on" : "off",
              gst.sampler_max_aniso, eg);
       mf_job_destroy(&jg);
+   }
+   /* ---------------- job H: attributes that are declared, but not read ---------------- */
+   {
+      /* Each shader reads what it was compiled for, plus one value where the hardware wants one: of attribute 0 with
+       * a built-in (GFXH-1602), of any attribute if it reads none (GFXH-930). The decoder checks both rules and the
+       * size of the segment. Here: nothing else is added, a value that no shader wants is not fetched from the
+       * vertex buffer, and the code loads its values from where the records put them. */
+      const uint8_t two[4] = { 2, 2, 2, 2 };
+      const uint32_t divisor[4] = { 0, 1, 0, 2 };
+      FILE *ha = open_out(outdir, "attributes.clif");
+      for (unsigned c = 0; c < 256; c++) {
+         const unsigned read = c & 15;
+         /* late: only the V3D compiler finds out that the varying, and what goes into it, is not read */
+         const bool vid = c & 16, iid = c & 32, all = c & 64, late = c & 128;
+         char name[80];
+         snprintf(name, sizeof(name), "job H (reads %x%s%s%s%s)", read, vid ? ", vertex id" : "",
+                  iid ? ", instance id" : "", all ? ", all for the position" : "", late ? ", varying not read" : "");
+         struct mf_render_pipeline hp;
+         CHECK(mf_pipeline_compile(&dev, make_vs_reads(&dev, read, vid, iid, all),
+                                   late ? make_fs_plain(&dev) : make_fs(&dev), 4, two, false, false, &hp, NULL),
+               "%s compile", name);
+         struct mf_job jh;
+         CHECK(mf_job_begin(&dev, &jh, &fb, MF_LOAD_CLEAR, clear), "%s begin", name);
+         struct mf_draw dh = d;
+         dh.pipeline = &hp;
+         dh.instance_count = 3;
+         if (late)
+            dh.num_textures = 0;
+         for (unsigned i = 0; i < 4; i++) {
+            dh.attr_offsets[i] = 4 * i;
+            dh.attr_divisor[i] = divisor[i];
+         }
+         CHECK(mf_job_draw(&jh, &dh), "%s draw", name);
+         struct mf_submit_cl sh;
+         CHECK(mf_job_end(&jh, &sh), "%s end", name);
+         fprintf(vlog, "== %s ==\n", name);
+         const uint32_t eh = mf_validate_submit(&dev, &sh, jh.bos, jh.bo_count, &st, vlog);
+         CHECK(eh == 0, "%s: %u validation errors (see validate.txt)", name, eh);
+         CHECK(attr_records.count == 4, "%s: %u attribute records", name, attr_records.count);
+
+         const uint8_t *want[2] = { ((const struct v3d_vs_prog_data *)hp.cs.prog_data)->vattr_sizes,
+                                    ((const struct v3d_vs_prog_data *)hp.vs.prog_data)->vattr_sizes };
+         const uint32_t *got[2] = { attr_records.bin, attr_records.render };
+         const unsigned for_pos = all ? read : read & -read, ids = vid + iid;
+         for (unsigned k = 0; k < 2; k++) {
+            const unsigned reads = k && !late ? read : for_pos;
+            uint32_t places = (1u << ids) - 1, at = ids, more = 0;
+            for (unsigned i = 0; i < 4; i++) {
+               CHECK(want[k][i] == ((reads >> i) & 1 ? 2 : 0), "%s: attribute %u has size %u", name, i, want[k][i]);
+               CHECK(got[k][i] == want[k][i] || (got[k][i] == 1 && !want[k][i]), "%s: shader %u reads %u of attribute %u",
+                     name, k, got[k][i], i);
+               more += got[k][i] - want[k][i];
+               places |= ((1u << want[k][i]) - 1) << at;
+               at += got[k][i];
+            }
+            CHECK(more == (!reads || (ids && !(reads & 1))), "%s: shader %u reads %u more", name, k, more);
+            CHECK(attr_records.vpm[k] == places, "%s: shader %u loads the values %x, they are at %x", name, k,
+                  attr_records.vpm[k], places);
+         }
+         for (unsigned i = 0; i < 4; i++) {
+            const bool own = !want[0][i] && !want[1][i] && (got[0][i] || got[1][i]);
+            CHECK(own ? attr_records.address[i] == jh.indirect_bo->offset && !attr_records.stride[i]
+                      : attr_records.address[i] == vb_bo->offset + dh.vb.offset + 4 * i &&
+                           attr_records.stride[i] == dh.vb.stride && attr_records.divisor[i] == divisor[i],
+                  "%s: attribute %u is fetched from 0x%08x, stride %u", name, i, attr_records.address[i],
+                  attr_records.stride[i]);
+         }
+         fprintf(ha, "\n== %s ==\n", name);
+         mf_clif_dump(&dev, &sh, jh.bos, jh.bo_count, ha, true);
+         mf_job_destroy(&jh);
+         mf_pipeline_destroy(&dev, &hp);
+      }
+      fclose(ha);
+      printf("job H: 256 pipelines with attributes that they do not read\n");
    }
    fclose(vlog);
    FILE *cb = open_out(outdir, "quad.clif");

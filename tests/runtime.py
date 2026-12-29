@@ -51,8 +51,11 @@ for node, keys in (
         if packed.get(node, key) != original.get(node, key):
             raise SystemExit(f"Changed Apple platform identity at {node}/{key}")
 
+if packed.get("/device-tree/defaults", "sleep-disabled") is not None:
+    raise SystemExit("The device tree disables sleep")
+
 # Also reject stale images produced before the packaging check was added.
-prefix = b"debug=0x14e "
+prefix = b"debug=0x14a "
 if image.count(prefix) != 1:
     raise SystemExit("Cannot identify the assembled kernel command line")
 start = image.index(prefix)

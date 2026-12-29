@@ -101,7 +101,7 @@ struct EdidMode {
     EdidTiming timings[kEdidMaxTimings];
 };
 
-/* Prepare the property channel without configuring clocks or starting the watchdog. */
+/* Prepare the property channel without configuring clocks or starting the thermal limit. */
 bool prepare() noexcept;
 bool init() noexcept;
 bool is_ready() noexcept;
@@ -156,6 +156,8 @@ bool parse_edid_full(const uint8_t *edid, uint32_t edid_len, EdidMode &out,
 /* The whole record of a display with more than two blocks, as last read on this port. */
 const uint8_t *full_edid(uint32_t port) noexcept;
 
+// Switches on a device by its number in the firmware's list.
+[[nodiscard]] bool power_on(uint32_t device) noexcept;
 bool set_clock_state(uint32_t clk_id, uint32_t state) noexcept;
 bool set_clock_rate(uint32_t clk_id, uint32_t rate_hz, uint32_t skip_turbo,
                     uint32_t *actual_hz = nullptr) noexcept;
@@ -163,6 +165,7 @@ bool get_clock_rate(uint32_t clk_id, uint32_t *out_hz) noexcept;
 bool get_max_clock_rate(uint32_t clk_id, uint32_t *out_hz) noexcept;
 bool get_clock_measured(uint32_t clk_id, uint32_t *out_hz) noexcept;
 bool get_temperature(uint32_t *out_millic) noexcept;
+uint32_t heat_level() noexcept; // clock_policy::Heat, updated every 5 seconds
 bool get_rtc_reg(uint32_t reg_id, uint32_t *out_val) noexcept;
 bool set_rtc_reg(uint32_t reg_id, uint32_t val) noexcept;
 bool get_board_mac(uint8_t out_mac[6]) noexcept;

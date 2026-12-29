@@ -202,6 +202,11 @@ void update_timesync_mac(const uint8_t mac[6]) noexcept {
     }
 }
 
+void update_timesync_mtu(uint32_t mtu) noexcept {
+    if (!g_eth_stub_ok) return;
+    kpi_IORegistryEntry_setPropU64(g_eth_if_instance, "IOMaxTransferUnit", mtu, 32u);
+}
+
 void update_timesync_link(bool up, uint32_t speed_mbps) noexcept {
     if (!g_eth_stub_ok || !g_eth_ctrl_instance) return;
     auto *ctrl = static_cast<IOService *>(g_eth_ctrl_instance);

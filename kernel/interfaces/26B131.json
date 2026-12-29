@@ -23,6 +23,12 @@
       "count": 311,
       "constant": "kVtableSlotsAppleSMC"
     },
+    "__ZTV20AppleSMCKeysEndpoint": {
+      "count": 311,
+      "methods": {
+        "kSlotSmcReadKey": [277, "__ZN20AppleSMCKeysEndpoint17smcReadKeyWithSMCEjhyPv"]
+      }
+    },
     "__ZTV19AppleUSBAudioEngine": {
       "count": 435,
       "methods": {
@@ -255,8 +261,37 @@
         "kSlotStop": [191, "__ZN9IOService4stopEPS_"],
         "kSlotMatchPropertyTableScore": [205, "__ZN9IOService18matchPropertyTableEP12OSDictionaryPi"],
         "kSlotMatchPropertyTable": [206, "__ZN9IOService18matchPropertyTableEP12OSDictionary"],
+        "kSlotGetWorkLoop": [215, "__ZNK9IOService11getWorkLoopEv"],
         "kSlotNewUserClient5": [244, "__ZN9IOService13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient"],
         "kSlotNewUserClient4": [245, "__ZN9IOService13newUserClientEP4taskPvjPP12IOUserClient"]
+      }
+    },
+    "__ZTV21IOUSBDeviceController": {
+      "count": 346,
+      "constant": "kVtableSlotsIOUSBDeviceController"
+    },
+    "__ZTV30AppleVirtIOUSBDeviceController": {
+      "count": 346,
+      "methods": {
+        "kSlotUsbDevSoftDisconnect": [279, "__ZN30AppleVirtIOUSBDeviceController14softDisconnectEN21IOUSBDeviceController41IOUSBDeviceControllerSoftDisconnectReasonE"],
+        "kSlotUsbDevGoOnBus": [281, "__ZN30AppleVirtIOUSBDeviceController7goOnBusEb"],
+        "kSlotUsbDevAccessoryCable": [283, "__ZN30AppleVirtIOUSBDeviceController27connectedWithAccessoryCableEv"],
+        "kSlotUsbDevStallEndpoint": [284, "__ZN30AppleVirtIOUSBDeviceController19handleStallEndpointEib"],
+        "kSlotUsbDevAbortEndpoint": [285, "__ZN30AppleVirtIOUSBDeviceController19handleAbortEndpointEi"],
+        "kSlotUsbDevAddressBeforeStatus": [286, "__ZN30AppleVirtIOUSBDeviceController30handleSetAddressPreStatusPhaseEi"],
+        "kSlotUsbDevAddressAfterStatus": [287, "__ZN30AppleVirtIOUSBDeviceController31handleSetAddressPostStatusPhaseEi"],
+        "kSlotUsbDevConnectionSpeed": [288, "__ZN30AppleVirtIOUSBDeviceController18getConnectionSpeedEv"],
+        "kSlotUsbDevEndpointIds": [289, "__ZN30AppleVirtIOUSBDeviceController34provideEndpointIDsForConfigurationEP7OSArrayPh"],
+        "kSlotUsbDevPrepareConfiguration": [290, "__ZN30AppleVirtIOUSBDeviceController20prepareConfigurationEP7OSArray"],
+        "kSlotUsbDevActivateEndpoint": [291, "__ZN30AppleVirtIOUSBDeviceController16activateEndpointEiiii33tIOUSBDeviceInterfacePipeProperty"],
+        "kSlotUsbDevDeactivateEndpoint": [292, "__ZN30AppleVirtIOUSBDeviceController18deactivateEndpointEi"],
+        "kSlotUsbDevCreateBuffer": [293, "__ZN30AppleVirtIOUSBDeviceController14createIOBufferEjy"],
+        "kSlotUsbDevEndpointStalled": [296, "__ZN30AppleVirtIOUSBDeviceController17isEndpointStalledEi"],
+        "kSlotUsbDevResetToggle": [297, "__ZN30AppleVirtIOUSBDeviceController23resetEndpointDataToggleEi"],
+        "kSlotUsbDevReEnumerate": [305, "__ZN30AppleVirtIOUSBDeviceController18forceReEnumerationEv"],
+        "kSlotUsbDevRemoteWake": [308, "__ZN30AppleVirtIOUSBDeviceController17doRemoteWakeGatedEv"],
+        "kSlotUsbDevControlState": [322, "__ZN30AppleVirtIOUSBDeviceController31handleControlRequestStateChangeEN25IOUSBDeviceControlRequest20tControlRequestStateES1_"],
+        "kSlotUsbDevIoGated": [339, "__ZN30AppleVirtIOUSBDeviceController7ioGatedEP24_IOUSBDeviceIORequestTag"]
       }
     },
     "__ZTV12IOUserClient": {

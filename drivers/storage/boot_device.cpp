@@ -6,6 +6,9 @@
 #include "identity_guard.hpp"
 #include "cooling.hpp"
 #include "led_tree.hpp"
+#include "port.hpp"
+#include "supply_tree.hpp"
+#include "sd_tree.hpp"
 #include "header_config.hpp"
 #include "rp1_interrupts.hpp"
 #include "dwc3_tree.hpp"
@@ -40,6 +43,7 @@ inline constexpr uint32_t kBootModeHttp = 7u;
 /* GPT stores the first three GUID fields little-endian. */
 inline constexpr uint8_t kGptByteOrder[16] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
 inline constexpr char kPartUuidToken[] = "root=PARTUUID=";
+inline constexpr char kOpenTimeoutToken[] = "watchdog.open_timeout=";
 
 enum NodeKind : uint8_t { kOther = 0, kRoot, kChosen, kBootloader, kBootloaderUsb, kPower, kSoc, kHdmi0, kHdmi1, kAxi, kDma40, kEth,
     kPcie2, kRp1, kI2C1, kSpi0, kTarget };
@@ -54,6 +58,10 @@ struct State {
     bool fdt_ok;
     fan::Config fan_config;
     led::Config act_led;
+    bool usb_c_device;
+    bool dummy_audio;
+    supply::Supply supply;
+    sd::Queueing sd_queueing;
     header::Config ports;
     bool have_boot_mode;
     bool have_partition;
@@ -80,6 +88,7 @@ struct State {
     uint32_t pcie1_speed;   /* max-link-speed on pcie@1000110000, 0 until the FDT is read */
     bool have_rtc_charge;
     uint32_t rtc_charge_uv;
+    uint32_t watchdog_open_timeout;
 };
 State g{};
 
@@ -139,8 +148,19 @@ const char *boot_mode_name(uint32_t mode) noexcept {
     }
 }
 
+/* A value that isn't a 32-bit number changes nothing. */
+void parse_open_timeout(const uint8_t *s, uint32_t len) noexcept {
+    uint64_t seconds = 0;
+    for (uint32_t i = 0; i < len; ++i) {
+        if (s[i] < '0' || s[i] > '9') return;
+        seconds = seconds * 10u + (s[i] - '0');
+        if (seconds > UINT32_MAX) return;
+    }
+    if (len) g.watchdog_open_timeout = static_cast<uint32_t>(seconds);
+}
+
 /* cmdline.txt reaches /chosen "bootargs" (the firmware may prepend its own arguments). Like
- * Linux, the last root= token wins. */
+ * Linux, the last token of a kind wins. */
 void parse_bootargs(const uint8_t *s, uint32_t len) noexcept {
     constexpr uint32_t kTokLen = sizeof(kPartUuidToken) - 1u;
     uint32_t i = 0;
@@ -149,6 +169,12 @@ void parse_bootargs(const uint8_t *s, uint32_t len) noexcept {
         const uint32_t start = i;
         while (i < len && s[i] && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r') ++i;
         const uint32_t tok_len = i - start;
+        constexpr uint32_t kTimeoutLen = sizeof(kOpenTimeoutToken) - 1u;
+        if (tok_len >= kTimeoutLen &&
+            bytes_eq(s + start, reinterpret_cast<const uint8_t *>(kOpenTimeoutToken), kTimeoutLen)) {
+            parse_open_timeout(s + start + kTimeoutLen, tok_len - kTimeoutLen);
+            continue;
+        }
         if (tok_len < kTokLen || !bytes_eq(s + start, reinterpret_cast<const uint8_t *>(kPartUuidToken), kTokLen)) {
             continue;
         }
@@ -420,6 +446,10 @@ const char *read_firmware_fdt() noexcept {
         const firmware::Tree tree{copy, static_cast<uint32_t>(size)};
         g.fan_config=fan::discover(tree);
         g.act_led = led::discover(tree);
+        g.usb_c_device = usb::port::enabled(tree);
+        g.dummy_audio = firmware::loads(tree.get("/chosen", "bootargs"), "snd_dummy");
+        g.supply = supply::read(tree);
+        g.sd_queueing = sd::discover(tree);
         const auto speed = tree.get("/axi/pcie@1000110000", "max-link-speed");
         g.pcie1_speed = platform::pcie::link_speed_limit(speed.bytes, speed.size);
         constexpr auto rtc = "/soc@107c000000/rpi_rtc";
@@ -543,11 +573,20 @@ const fan::Config &cooling() noexcept { return g.fan_config; }
 
 const led::Config &activity_led() noexcept { return g.act_led; }
 
+bool usb_c_device() noexcept { return g.usb_c_device; }
+bool dummy_audio() noexcept { return g.dummy_audio; }
+
+const supply::Supply &power_supply() noexcept { return g.supply; }
+
+sd::Queueing sd_queueing() noexcept { return g.sd_queueing; }
+
 bool rtc_charge_microvolts(uint32_t &microvolts) noexcept {
     if (!g.have_rtc_charge) return false;
     microvolts = g.rtc_charge_uv;
     return true;
 }
+
+uint32_t watchdog_open_timeout() noexcept { return g.watchdog_open_timeout; }
 
 bool ethernet_mac(uint8_t out_mac[6]) noexcept {
     if (!out_mac || !g.fdt_ok || !g.have_eth_mac) return false;

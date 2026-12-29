@@ -2,9 +2,11 @@
 extern "C" {
 #include "hevcfe.h"
 }
-// The one owner of the HEVC decoder, its interrupt and IOMMU2. Nothing here is
-// reachable from a client. All calls except usable() are serialized by the
-// service: one job, or one isolate(), at a time, on a thread that may sleep.
+#include "isp.hpp"
+// The one owner of the HEVC decoder, its interrupt and IOMMU2, which the camera
+// processor shares. Nothing here is reachable from a client. The service calls
+// everything except usable() on threads that may sleep: one run() and one
+// convert() at a time, together only for the same space, and isolate() alone.
 namespace pectin::hevc {
 inline constexpr uint32_t host_page=16384, leaf=4096, guard=65536;
 inline constexpr uint32_t table_count=256;      // second level tables, 4 MiB each
@@ -32,6 +34,10 @@ namespace engine {
 [[nodiscard]] bool healthy() noexcept;      // cool, and no active power warning
 [[nodiscard]] bool start() noexcept;        // once per boot, then just usable()
 [[nodiscard]] bool isolate(Space &) noexcept;
+// Converts one picture. The caller has just mapped the output and unmaps it with
+// forget(), after which the camera processor can no longer reach it.
+[[nodiscard]] Ran convert(Space &,const isp::Job &,uint32_t &us) noexcept;
+[[nodiscard]] bool forget(Space &) noexcept;
 [[nodiscard]] Ran run(Space &,const hfe_write (&one)[HFE_PHASE1_WRITES],
                       const hfe_write (&two)[HFE_PHASE2_WRITES],uint32_t commands,Took &) noexcept;
 uint32_t reason() noexcept;                 // line number of the first failure

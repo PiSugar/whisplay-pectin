@@ -57,6 +57,15 @@ bool single(Send send, Tag<N> &tag) noexcept {
     return exchange(send, unused, tag);
 }
 
+// As in Linux, the state in the answer doesn't count: a Pi 500+ reports its working USB-C port as off.
+// https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/pmdomain/bcm/raspberrypi-power.c
+template<class Send>
+bool power_on(Send send, uint32_t device) noexcept {
+    Tag<2> request(0x28001, device, 1);
+    uint32_t response;
+    return exchange(send, response, request) && response == 0x80000000u;
+}
+
 template<class Send>
 bool framebuffer(Send send, uint32_t width, uint32_t height, uint32_t depth,
                  bool double_buffer, FramebufferInfo &output, FbAllocDiag &diag) noexcept {

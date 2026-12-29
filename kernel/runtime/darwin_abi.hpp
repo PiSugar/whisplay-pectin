@@ -324,7 +324,6 @@ extern char kpi_sysctl__kern_children[];
 extern pectin::SysctlOid kpi_pl031_sysctl_monotonicclock;
 extern pectin::SysctlOid kpi_pl031_sysctl_monotonicclock_usecs;
 uint64_t kpi_mach_absolute_time(void);
-uint64_t kpi_mach_continuous_time(void);
 uintptr_t kpi_ml_io_map(uint64_t phys_addr, uint64_t size);
 void *kpi_IOMallocData(size_t size);
 void kpi_IOFreeData(void *address, size_t size);
@@ -367,6 +366,13 @@ void *kpi_cpu_to_processor(int cpu);
 int kpi_processor_info(void *processor, int flavor, void **host, uint32_t *info, uint32_t *count);
 unsigned int kpi_ml_get_cpu_count(void);
 extern const int kpi_hz;
+/* What XNU calls to turn the machine off (0) or to restart it (1, after a panic 4). */
+using PlatformHaltFn = int (*)(unsigned int type);
+extern PlatformHaltFn kpi_PE_halt_restart;
+bool kpi_IOPMRootDomainGetWillShutdown(void);
+bool kpi_vfs_shutdown_in_progress(void);
+bool kpi_vfs_shutdown_finished(void);
+uint64_t kpi_vfs_last_completion_time(void);    /* mach_absolute_time of the last disk operation */
 int kpi_IOFindBSDRoot(char *rootName, unsigned int rootNameSize, uint32_t *rootDev, uint32_t *flags);
 int kpi_OSKextLoadKextWithIdentifier(const char *kext_id);
 
@@ -489,6 +495,12 @@ uint32_t kpi_IOSurface_getHeight(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getBytesPerRow(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getBytesPerElement(const pectin::IOSurface *surf);
 uint32_t kpi_IOSurface_getPixelFormat(const pectin::IOSurface *surf);
+uint32_t kpi_IOSurface_getPlaneCount(const pectin::IOSurface *surf);
+uint64_t kpi_IOSurface_getPlaneOffset(const pectin::IOSurface *surf, uint32_t plane);
+uint32_t kpi_IOSurface_getPlaneBytesPerRow(const pectin::IOSurface *surf, uint32_t plane);
+void kpi_IOSurface_increment_use_count(pectin::IOSurface *surf);
+void kpi_IOSurface_decrement_use_count(pectin::IOSurface *surf);
+void kpi_IOSurface_getBulkAttachments(const pectin::IOSurface *surf, void *block, uint64_t *size);
 
 // RP1 USB adapter, adapted from Cam396/ProjectMalum (MIT), copyright (c) 2026 cam396.
 // See docs/apple-usb.md and third_party/licenses/cam396.txt.
@@ -514,6 +526,8 @@ uintptr_t kpi_IOMemoryMap_getVirtualAddress(pectin::IOMemoryMap *self);
 pectin::OSObject *kpi_IOUserClient_copyClientEntitlement(pectin::task_t task, const char *name);
 pectin::IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_withOptions(
     pectin::IOOptionBits options, size_t capacity, size_t alignment);
+pectin::IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_inTaskWithPhysicalMask(
+    pectin::task_t task, pectin::IOOptionBits options, uint64_t capacity, uint64_t mask);
 void *kpi_IOBufferMemoryDescriptor_getBytesNoCopy(pectin::IOBufferMemoryDescriptor *self);
 pectin::IODirection kpi_IOMemoryDescriptor_getDirection(const pectin::IOMemoryDescriptor *self);
 pectin::IOByteCount kpi_IOMemoryDescriptor_getLength(const pectin::IOMemoryDescriptor *self);
@@ -577,6 +591,8 @@ void kpi_mbuf_setlen(pectin::mbuf_t mbuf, size_t len);
 pectin::errno_t kpi_mbuf_setdata(pectin::mbuf_t mbuf, void *data, size_t len);
 pectin::addr64_t kpi_mbuf_data_to_physical(void *ptr);
 pectin::mbuf_t kpi_mbuf_next(const pectin::mbuf_t mbuf);
+pectin::errno_t kpi_mbuf_setnext(pectin::mbuf_t mbuf, pectin::mbuf_t next);
+pectin::errno_t kpi_mbuf_setflags_mask(pectin::mbuf_t mbuf, uint32_t flags, uint32_t mask);
 pectin::errno_t kpi_mbuf_setnextpkt(pectin::mbuf_t mbuf, pectin::mbuf_t next);
 size_t kpi_mbuf_pkthdr_len(const pectin::mbuf_t mbuf);
 void kpi_mbuf_pkthdr_setlen(pectin::mbuf_t mbuf, size_t len);

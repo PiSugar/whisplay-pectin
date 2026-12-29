@@ -22,6 +22,11 @@ void verify_root(uint64_t root_media_id, const char *root_name) noexcept;
 /* True once the persistent keystore partition is mounted and ready for non-blocking writes. */
 bool is_persistent() noexcept;
 
+/* A few bytes in the store's header, apart from the keystore's images so that they take none of its
+ * slots. Reading waits until the startup drive is open. Both fail without a persistent store. */
+bool read_note(void *out, uint32_t size) noexcept;
+bool write_note(const void *note, uint32_t size) noexcept;
+
 }  // namespace pectin::nvstore
 
 /* Entry points that the kext builder branches to from the kernelcache

@@ -10,13 +10,18 @@ constexpr uint32_t rx_upper = 0x4d4, tx_upper = 0x4c8;
 constexpr uint32_t secondary_rx = 0x480, secondary_tx = 0x440, secondary_disable = 0x620;
 
 template<class Device>
-void program_queues(Device &port, uint64_t rx, uint64_t tx, uint64_t parked, uint32_t enabled) {
+void program_rings(Device &port, uint64_t rx, uint64_t tx) {
     auto base = [&](uint32_t low, uint32_t high, uint64_t address) {
         port.wr32(low, uint32_t(address));
         port.wr32(high, uint32_t(address >> 32));
     };
     base(rx_base, rx_upper, rx);
     base(tx_base, tx_upper, tx);
+}
+
+template<class Device>
+void program_queues(Device &port, uint64_t rx, uint64_t tx, uint64_t parked, uint32_t enabled) {
+    program_rings(port, rx, tx);
     for (unsigned i = 0; i != 7; ++i) {
         if (!(enabled & (2u << i))) continue;
         port.wr32(secondary_rx + i * 4, uint32_t(parked));

@@ -73,7 +73,7 @@ The [MIT license](LICENSE) covers original Pectin code and documentation. Third-
 
 - **Dependencies.** Discuss new dependencies with maintainers before adopting them in place of independent work. Keep upstream archives external. Pin and verify inputs, track patches and build scripts in [third_party/](third_party/), and keep manual builds and [installer downloads](tools/prepare/sources.py) in sync.
 - **Adaptations.** Record the upstream path and revision or digest, Pectin destination, retained material and modifications. Link both implementations when comparing them. Review mixed files function by function. Renaming or translating code leaves its origin unchanged. Preserve credit when authorship is uncertain.
-- **Independent implementations.** Design from verified interfaces and observable requirements. Record influential references even when no code is copied.
+- **Independent implementations.** Design from verified interfaces and observable requirements. Credit a source when code, a full routine or the key idea came from it.
 - **Attribution.** Preserve copyright, license and modification notices alongside adapted material. Update `ACKNOWLEDGMENTS.md` for significant contributions and required credits. Retain Cam396's Project Malum credit for the kernelcache approach and reused work.
 - **Packaged notices.** Recheck generated data, headers and statically linked components when dependencies or build options change. Add notice texts to [third_party/licenses/](third_party/licenses/) and register them in [graphics/metal/notices.py](graphics/metal/notices.py). Run `make test-notices`, then rebuild and verify affected bundles. Never edit a signed bundle in place.
 

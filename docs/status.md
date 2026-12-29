@@ -1,52 +1,39 @@
 # Hardware results and limitations
 
-All three boards reached the desktop with hardware acceleration on **macOS 27.2.1 (26B131)**. These results cover tests through 16 December 2026 and refer to the Pi 5 unless otherwise indicated. Later results give their own date.
+What has been tried on real boards with **macOS 27.2.1 (26B131)**, and what is still untested.
 
 ## Tested configurations
 
-| Board | Startup disk | Confirmed on this configuration |
+| Board | Startup disk | Works |
 | --- | --- | --- |
-| Raspberry Pi 5, 8 GB | USB SSD | Four cores, accelerated desktop, dual HDMI, USB input and storage, Ethernet, SSH and the [40-pin header](header.md) |
-| Compute Module 5, 4 GB, CM5 IO Board | PCIe NVMe SSD | Four cores, accelerated 1080p desktop, Ethernet, SSH, automatic cooling and [NVMe health reporting](#compute-module-5-with-nvme) |
-| Raspberry Pi 500+, 16 GB | USB SSD | Four cores, accelerated 720p desktop, Ethernet and SSH. macOS detected the integrated keyboard and the internal 256 GB NVMe drive. |
+| Raspberry Pi 5, 8 GB | USB SSD, microSD card | Accelerated desktop on both HDMI outputs, USB, Ethernet, SSH and the [40-pin header](header.md) |
+| Compute Module 5, 4 GB, CM5 IO Board | NVMe SSD | Accelerated 1080p desktop, Ethernet, SSH, automatic cooling and [NVMe health](#nvme) |
+| Raspberry Pi 500+, 16 GB | Internal NVMe SSD, USB SSD | Accelerated desktop, built-in keyboard, Ethernet and SSH |
 
-On the 500+, two USB boots reached Finder using `bcm2712-rpi-500.dtb` and a GPIO serial console. A separate direct-boot installation on an internal 256 GB NVMe SSD reached the desktop with a diagnostic kernel using the [dedicated UART10 console](uart.md). The firmware handed off with the PCIe link down and the NVMe driver brought it back up. The name and password screen avoided a repeated SecurityAgent crash while rendering account pictures.
-
-A subsequent fresh installation on the 500+ reached the desktop with the standard quiet kernel and the installer’s name and password screen. [First startup](../tools/prepare/README.md#first-startup) took about 13 minutes including interactive setup. The test did not isolate the cause of the earlier boot delay or measure subsequent startups.
-
-System Information shows the Raspberry Pi product name, board-derived serial number and installed memory. The macOS model identifier `VirtualMac2,1` is expected. A 2 GB configuration remains unverified.
+Boards with 2 GB of memory are untested. The model identifier `VirtualMac2,1` is expected on every board.
 
 ## Displays and desktop
 
-On the Pi 5, System Settings extended the desktop across both HDMI outputs. Both monitors ran simultaneously at the following settings.
+On the Pi 5, two monitors ran at the same time, one at 2560 × 1440 and 144 Hz (1280 × 720 HiDPI), the other at 1920 × 1080 and 120 Hz. Monitors can be connected and removed while macOS runs. Without one, the desktop is a virtual 1920 × 1080 display.
 
-| HDMI signal | Refresh rate | Desktop |
-| --- | ---: | --- |
-| 2560 × 1440 | 144 Hz | 1280 × 720 HiDPI |
-| 1920 × 1080 | 120 Hz | 1920 × 1080 |
-
-The hardware pointer crossed between displays and stayed aligned through scaling changes. Hot-plugging worked from zero to one to two displays. Starting with both cables disconnected produced a virtual 1920 × 1080 desktop at 60 Hz. Connecting a monitor replaced it.
-
-Fast window movement can stutter even at high HDMI refresh rates. The desktop can also be busy for several minutes after startup, and opening an app for the first time can pause while Metal compiles shaders.
-
-On the 8 GB Pi 5 at 1920 × 1080 and 120 Hz, dragging one Finder window over another produced about **18 confirmed primary buffer changes per second**. The two 12-second trials recorded 182 and 183 changes in the roughly ten seconds of each drag covered by complete counter intervals. Two buffers can contain identical pixels, so this measures buffer changes rather than unique images.
+- Moving large windows can stutter, even at a high refresh rate.
+- The desktop can be busy for several minutes after startup.
+- An app can pause when it first opens, while Metal compiles its shaders.
 
 ## Graphics and media
 
 | Feature | Hardware result | Limit |
 | --- | --- | --- |
-| Metal | The Pi 5 and CM5 rendered all nine fixed test scenes. Compute results matched the CPU reference across 5,120 values. | Supported features vary by app. The driver reports a subset of Metal capabilities. |
-| Safari | JavaScript ran and Canvas returned all 11 expected gray levels. | The test covers pixel accuracy on a local page. Browser speed was not measured. |
-| HEVC | Two warm 1080p60 runs dropped 129 of 1,126 frames and 124 of 1,122 frames at the 20.2-second sample. The first launch stalled, advancing only 3.7 seconds in 23.3 seconds. In a test player on the Pi 500+ with the [faster memory setting](memory.md), the 4K Golden Gate wallpaper showed 30 pictures per second, a 1080p60 10-bit video about 55, and two 4K60 10-bit videos about 24 and 15. With the default setting it was 24 to 29, 41, 11 and 16. | The [hardware decoder](../drivers/video/hevc_engine.cpp) runs on BCM2712 boards with up to 16 GB of memory. It skips pictures it has no time for. |
-| HDMI audio | Stereo output at 48 kHz has worked on the Pi 5. | 5.1 and 7.1 are untested. |
-
-The Pi 5 took 481 ms and 2,458 ms to compile and draw two [offscreen test scenes](../tests/pi/pressure.m). Repeating the draws took 0.5 ms and 2.0 ms. Both images matched the Apple silicon reference. Each timing comes from a single draw with no control over the cache state.
+| Metal | The Pi 5 and CM5 rendered all nine test scenes correctly, and compute results matched the CPU. | Supported features vary by app. The driver reports a subset of Metal capabilities. |
+| Safari | JavaScript and Canvas work. | Browser speed was not measured. |
+| HEVC | 4K 10-bit video plays at normal speed on the Pi 5, [decoded](../drivers/video/hevc_engine.cpp) and [rearranged](../drivers/video/isp.cpp) in hardware. | 4K at 60 pictures per second needs full screen. It skips pictures it has no time for. |
+| HDMI audio | Stereo output at 48 kHz has worked on the Pi 5, and on both ports of the Pi 500+, also after moving the monitor to the other port. | 5.1, 7.1 and two monitors at once are untested. |
 
 ### Music
 
-Music 1.7.2 opened on the Pi 500+, created its library and played a local AAC file over HDMI. At every launch it shows “An unknown error occurred (-42408)” because [FairPlay](keystore.md#security-model-and-tradeoffs) is unavailable. Click **OK** to continue. Protected songs don’t play.
+Music plays local files over HDMI. Protected songs don’t play, because [FairPlay](keystore.md#security-model-and-tradeoffs) is unavailable. Click **OK** when “An unknown error occurred (-42408)” appears at launch.
 
-The installer turns off `fairplayd`. On the Pi this service exits before it answers, and Music and its library agent wait for it forever. On an existing installation, turn it off once and restart:
+If Music hangs on an older installation, turn off `fairplayd` once and restart. The installer does this on new drives.
 
 ```sh
 sudo launchctl disable system/com.apple.fairplayd
@@ -54,53 +41,34 @@ sudo launchctl disable system/com.apple.fairplayd
 
 ### High CPU usage at the login window
 
-While no one is signed in, `audiomxd` and `configd` keep the CPU busy and at full clock speed ([issue #21](https://github.com/Cosmo/pectin/issues/21)). On the Pi 500+ they used about 80% and 40% of a core after logging out.
-
-Sign in, then lock the screen with **Apple menu → Lock Screen** (Control-Command-Q) instead of logging out. With the screen locked, both processes stay at 0%. A video wallpaper uses more than three cores for about half a minute after locking. Then it stops and the CPU clocks down again.
+While no one is signed in, `audiomxd` and `configd` keep more than one core busy ([issue #21](https://github.com/Cosmo/pectin/issues/21)). Sign in, then lock the screen with **Apple menu → Lock Screen** (Control-Command-Q) instead of logging out.
 
 ## Networking and peripherals
 
-- **Ethernet and USB.** All three boards negotiated gigabit Ethernet. On the Pi 5 a USB keyboard, mouse and second drive worked alongside the USB system disk.
-- **Wireless.** The Pi 5 Wi-Fi interface turns on and off in macOS.
-- **microSD.** macOS starts from the built-in slot of a Pi 5 or from a USB reader.
-- **Benchmark uploads.** en0 carries `IOPrimaryInterface`, so apps that hash the primary MAC (Geekbench's system ID) find it, and `/chosen` reports `effective-production-status-ap = 1` because the vma2 DeviceTree's 0 marks a dev-fused prototype that the Geekbench Browser drops. The kernel also boots with `-engineering_sample_hide_status`, so `hw.engineering_sample` reads 0; Geekbench checks it too. The boot argument `pectin_devfused=1` keeps the booted production status.
-- **40-pin header.** GPIO17 passed input, output and interrupt checks. UART0 passed internal loopback at 115200 baud. I²C1 reported no device on an empty bus and SPI0 completed a four-byte transfer at 1 MHz. Tests did not include external serial, I²C or SPI peripherals.
+- **Ethernet.** Gigabit on all three boards.
+- **USB.** On the Pi 5, a keyboard, a mouse and a second drive work next to a USB startup disk.
+- **Sleep.** On the Pi 500+, sleep works, and the built-in keyboard, a USB mouse and the power button wake it. It also works on a Pi 5 with a USB startup disk, woken through a wireless USB receiver. The power button of the Pi 5, sleep on the other boards and connecting or unplugging USB devices during sleep are untested. A sleeping Pi can't be reached over the network. To keep it awake, turn on **System Settings → Energy → Prevent automatic sleeping when the display is off**.
+- **Sleep and USB traffic.** A streaming camera or a USB network adapter probably wakes the Pi at once, and so does letting go of a key held while it falls asleep.
+- **microSD.** [Command queueing](runtime.md#microsd-command-queueing) works with a 128 GB SanDisk Extreme A2 card and `dtparam=sd_cqe=2`. Removing a queueing card, a power cut and starting macOS from one are untested.
+- **USB-C.** The [network connection](usb-c.md) from a Pi 500+ to a Mac works. Windows and Linux are untested.
+- **40-pin header.** GPIO input, output and interrupts work on GPIO17. UART0 passed a loopback test, and I²C1 and SPI0 ran without a device connected. External serial, I²C and SPI devices are untested.
+- **Geekbench.** The Geekbench Browser drops results from prototype hardware, so Pectin reports a production device. The boot argument `pectin_devfused=1` keeps the original production status.
 
-## Compute Module 5 with NVMe
+## NVMe
 
-The CM5 booted from a SanDisk SSD Plus 250 GB A3N on the CM5 IO Board. NVMe controllers must accept 4 KiB memory pages. System Information reported S.M.A.R.T. status as Verified. Stats 3.1.4 displayed temperature, health and lifetime counters. See the [NVMe health check](../tests/pi/nvme_smart.c).
+The controller must accept 4 KiB memory pages. System Information shows the S.M.A.R.T. status, and Stats shows temperature and health. Drives in a USB enclosure may not report either.
 
-On a Pi 5 with a Phison E13 (PS5013) on a PCIe HAT, sequential 1 GiB writes ran at about 30 MB/s at both Gen 2 and Gen 3 x1. The driver mapped the whole request buffer, up to 64 MiB, before every NVMe command. Mapping it once per request raised writes to 391 MB/s at Gen 3 x1, with file reads at 464 MB/s and raw reads at 590 MB/s. A SHA-256 round trip of 512 MiB of random data matched.
+The internal 256 GB SSD of the Pi 500+ reads files at 736 MB/s and writes them at 511 MB/s. How Pectin [recovers from an SSD that hangs](runtime.md#nvme) was tested with a simulated drive only.
 
-DRAM-less controllers keep part of their mapping tables in a host memory buffer (HMB). The driver offers the size the controller prefers, capped at 128 MiB as Linux does by default, in contiguous chunks of up to 4 MiB. It respects the controller's minimum size, minimum descriptor size and descriptor limit, and offers the same buffer again after a controller reset. `HMBPreferredPages` and `HMBAllocatedPages` on `IONVMeController` show the request and the allocation. The boot argument `pectin_nvme_hmb_mb=<MiB>` changes the cap, and `0` turns the buffer off. The HMB made no measurable difference to sequential `dd` throughput on the E13. Its effect on random I/O has not been measured.
-
-The USB SanDisk Extreme Pro DDE1 reported S.M.A.R.T. as unsupported on both a Pi 5 and a Mac. The two tests used different units. NVMe health reporting does not imply USB passthrough.
-
-## Interrupts under load
-
-On 22 December 2026, the 8 GB Pi 5 ran with [native interrupt delivery](runtime.md#interrupt-delivery) and all four cores busy. The first build counted interrupts and still contained the relay, switched off. The second is the build without the relay.
-
-| Measurement | Counting build, 3 minutes | Without the relay, 70 seconds |
-| --- | --- | --- |
-| Extra delay on a 5 ms sleep, median | 1.8 ms | 1.4 ms |
-| 99th percentile | 11.6 ms | 5.6 ms |
-| Longest | 58.7 ms | 20.0 ms |
-| USB disk writes | 3 GB at 324 to 338 MB/s | 3 GB at 347 MB/s |
-| Uncached USB disk reads | Not tested | 19.4 GB at 383 MB/s |
-
-The counting build relayed no interrupts and lost no USB interrupts. It also received 1.5 GB over Ethernet during the run, and the mouse pointer stayed smooth. The runs used different disk and network loads, so the delays are not a direct comparison.
-
-The build without the relay also completed a three-minute run with 1.5 GB of network traffic. The system clock was corrected forward by 18.8 seconds during that run, which hides its longest delay. The 70-second run used a clock that such corrections do not affect. The counting build was measured with the system clock. A 654 ms delay in one of its shorter runs may have been a similar correction. Native delivery is untested on the CM5 and Pi 500+.
+SSDs without their own DRAM can borrow up to 128 MiB of the Pi’s memory. The boot argument `pectin_nvme_hmb_mb=<MiB>` changes this limit, and `0` turns it off.
 
 ## Monitoring and cooling
 
-The Pi 5 and CM5 followed the firmware fan curve and reported RPM. A privileged Pi 5 test requested 6,000 RPM and settled between 5,952 and 6,013 RPM. Releasing control or closing the connection restored automatic operation. See [cooling and manual control](cooling.md).
+The fan follows the [firmware fan curve](cooling.md) and reports its speed on the Pi 5 and CM5. On the Pi 5, setting the speed by hand and returning to automatic control also worked.
 
-### Interpreting hardware readings
-
-- Stats showed four Cortex-A76 cores on the Pi 5. The cores share one clock that varied from 1.5 to 2.4 GHz.
-- Multiple temperature labels can refer to the same chip sensor. [Power rail readings](cooling.md#power-readings) cannot establish total board or CPU power.
-- GPU renderer and tiler percentages include overlapping work. Adding them double-counts activity.
+- Several temperature labels can refer to the same chip sensor.
+- [Power readings](cooling.md#power-readings) don’t show what the whole board or the CPU uses.
+- GPU renderer and tiler percentages overlap, so don’t add them up.
 
 ## Results from earlier builds
 

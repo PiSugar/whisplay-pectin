@@ -62,7 +62,8 @@ static IOBufferMemoryDescriptor backing;
 enum class Fault { none, allocation, preparation, missing, fragmented, mapping };
 static Fault fault;
 static unsigned releases, completions, allocations, locks;
-static uint64_t ticks;
+static uint64_t ticks, segment = 0x8000;
+pectin::task_t kpi_kernel_task;
 
 extern "C" {
 void kpi_clock_get_uptime(uint64_t *value) { *value = ticks; }
@@ -74,6 +75,11 @@ IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_withOptions(IOOptionBits 
     ++allocations;
     assert(flags == 0x413 && n == 8192 && align == 16384);   // contiguous, write-combined
     return fault == Fault::allocation ? nullptr : &backing;
+}
+IOBufferMemoryDescriptor *kpi_IOBufferMemoryDescriptor_inTaskWithPhysicalMask(task_t task, IOOptionBits flags,
+                                                                             uint64_t n, uint64_t mask) {
+    assert(task == kpi_kernel_task && flags == 0x413 && n == 8192 && mask == 0xffffffff);
+    return &backing;
 }
 IOReturn kpi_IOGeneralMemoryDescriptor_prepare(IOMemoryDescriptor *, IODirection dir) {
     assert(dir == kIODirectionInOut);
@@ -87,7 +93,7 @@ addr64_t kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(IOMemoryDescriptor *, 
                                                          IOByteCount *length, IOOptionBits options) {
     assert(offset == 0 && options == 0);
     *length = fault == Fault::fragmented ? 8191 : 8192;
-    return fault == Fault::missing ? 0 : 0x8000;
+    return fault == Fault::missing ? 0 : segment;
 }
 alignas(16) static uint8_t mapped[8192];
 void *kpi_IOBufferMemoryDescriptor_getBytesNoCopy(IOBufferMemoryDescriptor *) {
@@ -119,6 +125,11 @@ static void verify_buffers() {
         assert(releases == (fault != Fault::allocation));
         assert(completions == (fault != Fault::allocation && fault != Fault::preparation));
     }
+    // A 32-bit device gets nothing that ends beyond its reach.
+    segment = 0xffffe000;
+    assert(region.alloc(8192, 4096, 0xffffffff) && region.phys == segment);
+    segment = 0xfffff000;
+    assert(!region.alloc(8192, 4096, 0xffffffff) && !region.valid());
 }
 
 int main() {

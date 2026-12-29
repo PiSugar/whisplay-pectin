@@ -42,7 +42,6 @@ constexpr uint32_t kPacketConfig = 0xc4, kPacketStatus = 0xcc, kCrp = 0xd0;
 constexpr uint32_t kCts0 = 0xd4, kCts1 = 0xd8, kScheduler = 0xe8;
 constexpr uint32_t kHorizontalA = 0xec, kHorizontalB = 0xf0; // Active width and front porch, sync and back porch.
 constexpr uint32_t kColorDepth = 0x18c;
-constexpr uint32_t kHotplug = 0x1c8;
 constexpr uint32_t kPhyRef = 0x1c, kPhyPost = 0x28, kPhyVco = 0x2c;
 constexpr uint32_t kRmOffset = 0x18;
 struct MaiImages {
@@ -108,10 +107,14 @@ constexpr uint32_t kDmaReset = 1u << 23;
 constexpr uint32_t kDmaProtection = 3u << 8;
 constexpr uint32_t kDmaRequestCsFlags = dma4_channel::persistent_policy(~0u);
 
+struct PortRegions {
+    MmioRegion hdmi, mai, packet, phy, rm;
+};
 MmioRegion g_hdmi, g_mai, g_packet, g_clock, g_dma, g_phy, g_rm;
 // Pinned for the boot. In particular, a failed DMA reset can never release an active ring.
 platform::UncachedDmaRegion g_buffer;
 uint32_t g_hvs_version;
+IOLock *g_sink_lock; // Each display reports its own monitor, from its own thread.
 uint32_t g_sink_state;
 uint32_t g_sink_port;
 uint32_t g_dma_config, g_dma_request;
@@ -121,7 +124,7 @@ size_t g_boot_edid_length;
 char g_sink_name[32];
 LpcmRates g_sink_rates;
 uint8_t g_iec_rate = 2, g_word_length = 2;
-uint8_t g_channels = kMaxChannels; // prepare checks the ring at its largest size.
+uint8_t g_channels;
 uint32_t g_running_rm, g_running_vco, g_running_sink_state;
 restoration::RecordLoan<pectin::packet::words_per_group> g_packet_return;
 bool g_quiesced, g_enable_only, g_armed;
@@ -129,10 +132,19 @@ bool g_quiesced, g_enable_only, g_armed;
 constexpr uint32_t kSinkReady = 1u;
 constexpr uint32_t kSinkInvalidated = 2u;
 constexpr uint32_t kSinkFlags = kSinkReady | kSinkInvalidated;
-constexpr uint32_t kSinkGenerationStep = kSinkFlags + 1u;
+constexpr uint32_t kSinkPortShift = 2;
+constexpr uint32_t kSinkGenerationStep = 1u << (kSinkPortShift + 1);
 bool g_owned, g_ungated, g_dma_stuck;
+// The sound unit (MAI) still runs for a stream of ours. It stays on if the link goes first, and the
+// setup of the next stream resets it.
+bool g_mai_ours[2]; // By port
 
-bool sink_ready(uint32_t state) noexcept { return (state & kSinkFlags) == kSinkReady; }
+constexpr uint32_t sink_port(uint32_t state) noexcept { return state >> kSinkPortShift & 1u; }
+
+// The registers are those of g_sink_port.
+bool sink_ready(uint32_t state) noexcept {
+    return (state & kSinkFlags) == kSinkReady && sink_port(state) == g_sink_port;
+}
 
 bool current_sink(uint32_t state) noexcept {
     return __atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE) == state;
@@ -149,10 +161,11 @@ struct Sample {
     uint32_t operator()() const noexcept { return region.rd32(offset); }
 };
 
+// The display driver finds monitors over DDC. The hot-plug bit can stay low with a picture on
+// screen, so it does not count here either.
 bool active_link(uint32_t state) noexcept {
     using generation_sample::observation;
     return sink_ready(state) && generation_sample::observe(state, current_sink,
-        observation{Sample{g_hdmi, kHotplug}, [](uint32_t word) noexcept { return (word & 1u) != 0; }},
         observation{Sample{g_hdmi, kScheduler}, [](uint32_t word) noexcept {
             return (word & pectin::scheduler::mode_active) != 0;
         }});
@@ -310,6 +323,7 @@ bool restore_audio_info_frame() noexcept {
             g_mai, g_hdmi, same_stream_link, kMai.reset, kEndRecovery);
         // Retirement after the final store must not repeat the shutdown.
         if (stopped.step != 2) return false;
+        g_mai_ours[g_sink_port] = false;
         g_quiesced = true;
     }
     if (!packet_link()) return false;
@@ -379,73 +393,164 @@ bool enabled() noexcept {
     return kpi_PE_parse_boot_argn("pectin_pi5", &pi, sizeof(pi)) && pi == 1 && audio != 0;
 }
 
-void capture_boot_sink(uint32_t port, const uint8_t *edid, size_t length, uint32_t hvs_version,
-                       const char *monitor) noexcept {
-    if (!enabled() || port >= sizeof(kPorts) / sizeof(kPorts[0]) || length > sizeof(g_boot_edid)) return;
-    const LpcmRates rates = hdmi_packets::lpcm_rates(edid, length);
-    if ((hvs_version != 0x53 && hvs_version != 0x54) || rates == LpcmRates{}) {
-        klog("[pectin:audio] HDMI%u EDID/capability or HVS revision unsupported\n", port);
+void select_port(uint32_t port, uint32_t hvs_version) noexcept {
+    if (!enabled() || port >= sizeof(kPorts) / sizeof(kPorts[0])) return;
+    if (hvs_version != 0x53 && hvs_version != 0x54) {
+        klog("[pectin:audio] HVS revision 0x%x unsupported\n", hvs_version);
         return;
     }
+    if (!g_sink_lock && !(g_sink_lock = kpi_IOLockAlloc())) return;
     g_sink_port = port;
     g_hvs_version = hvs_version;
+}
+
+static void (*g_sink_cb)(void *) noexcept = nullptr;
+static void *g_sink_ctx = nullptr;
+static uint32_t g_connection, g_connections;
+
+// There is one output for both ports. It stays with its monitor until that one goes, and then moves here.
+static struct {
+    uint8_t edid[sizeof(g_boot_edid)];
+    size_t length; // 0 without a second monitor that takes sound
+    char name[sizeof(g_sink_name)];
+} g_waiting;
+
+namespace {
+struct SinkGuard {
+    SinkGuard() noexcept { kpi_IOLockLock(g_sink_lock); }
+    ~SinkGuard() { kpi_IOLockUnlock(g_sink_lock); }
+    SinkGuard(const SinkGuard &) = delete;
+    SinkGuard &operator=(const SinkGuard &) = delete;
+};
+}
+
+uint32_t connected_sink() noexcept { return __atomic_load_n(&g_connection, __ATOMIC_ACQUIRE); }
+
+static void report_sink() noexcept {
+    if (auto *cb = __atomic_load_n(&g_sink_cb, __ATOMIC_ACQUIRE)) cb(__atomic_load_n(&g_sink_ctx, __ATOMIC_RELAXED));
+}
+
+static void copy_name(char (&out)[sizeof(g_sink_name)], const char *name) noexcept {
+    size_t n = 0;
+    for (; n + 1 < sizeof(out) && name[n]; ++n) out[n] = name[n];
+    out[n] = 0;
+}
+
+static bool takes_sound(uint32_t port, const LpcmRates &rates) noexcept {
+    if (!(rates == LpcmRates{})) return true;
+    klog("[pectin:audio] the monitor on HDMI%u takes no PCM sound\n", port);
+    return false;
+}
+
+static void keep_sink(const uint8_t *edid, size_t length, const LpcmRates &rates, const char *monitor) noexcept {
     g_sink_rates = rates;
     mem_copy(g_boot_edid, edid, length);
     g_boot_edid_length = length;
-    for (size_t i = 0; i + 1 < sizeof(g_sink_name) && monitor[i]; ++i) g_sink_name[i] = monitor[i];
-    __atomic_store_n(&g_sink_state, kSinkReady, __ATOMIC_RELEASE);
+    copy_name(g_sink_name, monitor);
+}
+
+static void connect_sink() noexcept {
+    if (!++g_connections) ++g_connections;
+    __atomic_store_n(&g_connection, g_connections, __ATOMIC_RELEASE);
+}
+
+void capture_boot_sink(const uint8_t *edid, size_t length, const char *monitor) noexcept {
+    if (!g_hvs_version || length > sizeof(g_boot_edid)) return;
+    const LpcmRates rates = hdmi_packets::lpcm_rates(edid, length);
+    if (!takes_sound(g_sink_port, rates)) return;
+    keep_sink(edid, length, rates, monitor);
+    __atomic_store_n(&g_sink_state, g_sink_port << kSinkPortShift | kSinkReady, __ATOMIC_RELEASE);
+    connect_sink();
 }
 
 const char *sink_name() noexcept { return g_sink_name[0] ? g_sink_name : "HDMI"; }
 const char *controller_compatible() noexcept { return g_controller_compatible; }
-
-static void (*g_sink_cb)(void *) noexcept = nullptr;
-static void *g_sink_ctx = nullptr;
 
 void set_sink_callback(void (*cb)(void *) noexcept, void *ctx) noexcept {
     __atomic_store_n(&g_sink_ctx, ctx, __ATOMIC_RELAXED);
     __atomic_store_n(&g_sink_cb, cb, __ATOMIC_RELEASE);
 }
 
-void invalidate_link() noexcept {
-    const uint32_t previous = __atomic_fetch_or(&g_sink_state, kSinkInvalidated, __ATOMIC_RELEASE);
-    if (sink_ready(previous)) vlog("[pectin:audio] display hot-plug invalidated the HDMI%u link\n", g_sink_port);
+// Whether the output belongs to the monitor on the other port.
+static bool output_elsewhere(uint32_t port) noexcept {
+    return connected_sink() && port != sink_port(__atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE));
 }
 
-void reconnect_sink(uint32_t port, const uint8_t *edid, size_t length) noexcept {
-    uint32_t previous = __atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE);
-    if ((previous & kSinkReady) == 0) return; // No audio sink was captured at boot.
-    if (port != g_sink_port || !edid || length == 0 || length > sizeof(g_boot_edid)) {
-        invalidate_link();
-        return;
+static void invalidate_locked() noexcept {
+    const uint32_t previous = __atomic_fetch_or(&g_sink_state, kSinkInvalidated, __ATOMIC_RELEASE);
+    if (sink_ready(previous)) vlog("[pectin:audio] HDMI%u link down\n", sink_port(previous));
+}
+
+static void reconnect_locked(uint32_t port, const uint8_t *edid, size_t length, const char *monitor) noexcept;
+
+static void remove_locked() noexcept {
+    invalidate_locked();
+    if (!__atomic_exchange_n(&g_connection, 0, __ATOMIC_ACQ_REL)) return;
+    if (g_waiting.length) {
+        const uint32_t other = sink_port(__atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE)) ^ 1u;
+        reconnect_locked(other, g_waiting.edid, g_waiting.length, g_waiting.name);
+        g_waiting.length = 0;
+    } else {
+        report_sink();
     }
-    bool same_edid = length == g_boot_edid_length;
-    for (size_t i = 0; same_edid && i < length; ++i) same_edid = edid[i] == g_boot_edid[i];
-    if (same_edid && sink_ready(previous)) return;
-    if (!same_edid) {
+}
+
+static void wait_for_output(uint32_t port, const uint8_t *edid, size_t length, const char *monitor) noexcept {
+    g_waiting.length = 0;
+    if (!takes_sound(port, hdmi_packets::lpcm_rates(edid, length))) return;
+    mem_copy(g_waiting.edid, edid, length);
+    copy_name(g_waiting.name, monitor);
+    g_waiting.length = length;
+    vlog("[pectin:audio] HDMI%u link up, HDMI%u keeps the sound\n", port, port ^ 1u);
+}
+
+static void reconnect_locked(uint32_t port, const uint8_t *edid, size_t length, const char *monitor) noexcept {
+    const uint32_t before = __atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE);
+    bool same = connected_sink() && port == sink_port(before) && length == g_boot_edid_length;
+    for (size_t i = 0; same && i < length; ++i) same = edid[i] == g_boot_edid[i];
+    if (same && sink_ready(before)) return;
+    if (!same) {
+        if (!output_elsewhere(port)) remove_locked();
+        if (output_elsewhere(port)) return wait_for_output(port, edid, length, monitor);
         const LpcmRates rates = hdmi_packets::lpcm_rates(edid, length);
-        if (rates == LpcmRates{}) {
-            invalidate_link();
-            return;
-        }
-        invalidate_link();
-        previous = __atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE);
-        g_sink_rates = rates;
-        mem_copy(g_boot_edid, edid, length);
-        g_boot_edid_length = length;
+        if (!takes_sound(port, rates)) return;
+        keep_sink(edid, length, rates, monitor);
     }
-    const uint32_t generation = (previous & ~kSinkFlags) + kSinkGenerationStep;
-    if (__atomic_compare_exchange_n(&g_sink_state, &previous, generation | kSinkReady,
-                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        vlog("[pectin:audio] HDMI%u %s\n", g_sink_port,
-             same_edid ? "reconnected with the same EDID" : "hot-plugged with new EDID");
-        if (auto *cb = __atomic_load_n(&g_sink_cb, __ATOMIC_ACQUIRE))
-            cb(__atomic_load_n(&g_sink_ctx, __ATOMIC_RELAXED));
-    }
+    const uint32_t previous = __atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE);
+    const uint32_t generation = (previous & ~(kSinkGenerationStep - 1)) + kSinkGenerationStep;
+    __atomic_store_n(&g_sink_state, generation | port << kSinkPortShift | kSinkReady, __ATOMIC_RELEASE);
+    vlog("[pectin:audio] HDMI%u link up, %s monitor\n", port, same ? "same" : "new");
+    if (!same) connect_sink();
+    report_sink();
+}
+
+void invalidate_link(uint32_t port) noexcept {
+    if (!g_hvs_version) return;
+    SinkGuard guard;
+    // Every new video mode reports the monitor again.
+    if (output_elsewhere(port)) g_waiting.length = 0;
+    else invalidate_locked();
+}
+
+void remove_sink(uint32_t port) noexcept {
+    if (!g_hvs_version) return;
+    SinkGuard guard;
+    if (output_elsewhere(port)) g_waiting.length = 0;
+    else remove_locked();
+}
+
+void reconnect_sink(uint32_t port, const uint8_t *edid, size_t length, const char *monitor) noexcept {
+    if (!g_hvs_version || port >= sizeof(kPorts) / sizeof(kPorts[0])) return; // No supported display hardware
+    if (!edid || length == 0 || length > sizeof(g_boot_edid)) return remove_sink(port);
+    SinkGuard guard;
+    reconnect_locked(port, edid, length, monitor);
 }
 
 bool link_ok() noexcept {
-    return active_link(__atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE));
+    using generation_sample::observation;
+    const uint32_t state = __atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE);
+    return active_link(state) && generation_sample::observe(state, current_sink,
+        observation{Sample{g_hdmi, kPacketConfig}, [](uint32_t word) noexcept { return (word & kPacketEnable) != 0; }});
 }
 
 bool link_clock_unchanged() noexcept {
@@ -527,21 +632,33 @@ static bool describe_ring() noexcept {
 }
 
 bool prepare() noexcept {
-    if (!sink_ready(__atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE))) return false;
+    if (!g_hvs_version) return false;
+    const uint32_t selected = sink_port(__atomic_load_n(&g_sink_state, __ATOMIC_ACQUIRE));
     uint32_t dma_request = 0;
-    g_controller_compatible = bootdev::hdmi_audio_route(g_sink_port, dma_request);
+    g_controller_compatible = bootdev::hdmi_audio_route(selected, dma_request);
     if (!g_controller_compatible) {
-        klog("[pectin:audio] HDMI%u DMA40 route unavailable in firmware device tree\n", g_sink_port);
+        klog("[pectin:audio] HDMI%u DMA40 route unavailable in firmware device tree\n", selected);
         return false;
     }
-    const PortRegisters &port = kPorts[g_sink_port];
-    if (!g_hdmi.map(port.hdmi, kAudioCoreBytes) || !g_mai.map(kHdAudio + port.mai_offset, kMaiBytes) ||
-        !g_packet.map(port.packets, kAudioSlotOffset + sizeof(AudioInfoFrame)) ||
-        !g_clock.map(kDvpClock, 0x0c) ||
-        !g_dma.map(hdmi_dma::registers.address, static_cast<uint32_t>(hdmi_dma::registers.size)) ||
-        !g_phy.map(port.phy, kPhyVco + sizeof(uint32_t)) || !g_rm.map(port.rate_manager, kRmOffset + sizeof(uint32_t)) ||
-        !link_ok() || !idle_dma() || (g_hdmi.rd32(kPacketConfig) & kPacketEnable) == 0 ||
-        !g_buffer.alloc(kMaxDmaBytes + sizeof(DmaControlBlock), kHostPageSize)) return false;
+    static PortRegions mapped[2];
+    const PortRegisters &port = kPorts[selected];
+    PortRegions &regions = mapped[selected];
+    if (!regions.rm.valid() &&
+        !(regions.hdmi.map(port.hdmi, kAudioCoreBytes) && regions.mai.map(kHdAudio + port.mai_offset, kMaiBytes) &&
+          regions.packet.map(port.packets, kAudioSlotOffset + sizeof(AudioInfoFrame)) &&
+          regions.phy.map(port.phy, kPhyVco + sizeof(uint32_t)) &&
+          regions.rm.map(port.rate_manager, kRmOffset + sizeof(uint32_t)))) return false;
+    if ((!g_clock.valid() && !g_clock.map(kDvpClock, 0x0c)) ||
+        (!g_dma.valid() &&
+         !g_dma.map(hdmi_dma::registers.address, static_cast<uint32_t>(hdmi_dma::registers.size))) ||
+        !idle_dma() ||
+        (!g_buffer.valid() && !g_buffer.alloc(kMaxDmaBytes + sizeof(DmaControlBlock), kHostPageSize))) return false;
+    g_hdmi = regions.hdmi;
+    g_mai = regions.mai;
+    g_packet = regions.packet;
+    g_phy = regions.phy;
+    g_rm = regions.rm;
+    g_sink_port = selected;
     setup_dma10_irq();
     const uint32_t fdt_dreq = dma_request & 31u;
     const uint32_t dreq = resolve_dreq(g_sink_port, g_hvs_version, fdt_dreq);
@@ -550,10 +667,8 @@ bool prepare() noexcept {
              g_sink_port, fdt_dreq, dreq);
     }
     g_dma_request = dreq;
-    if (!describe_ring()) {
-        g_buffer.release();
-        return false;
-    }
+    g_channels = kMaxChannels; // Checks the ring at its largest size.
+    if (!describe_ring()) return false;
     g_dma_config = kDmaProtection | (dma_request & kDmaRequestCsFlags);
     klog("[pectin:audio] HDMI%u %s: DMA10 DREQ=%u FIFO=0x%llx\n",
          g_sink_port, g_controller_compatible, dreq, static_cast<unsigned long long>(ring_fifo()));
@@ -583,6 +698,7 @@ struct StreamStart {
             .config = kMaiChannels | channel_mask(format.channels), .mapping = channel_map(format.channels),
             .packet = kPacketChannels | channel_mask(format.channels), .recovery_n = recovery_request(rate), .cts = cts,
         };
+        g_mai_ours[g_sink_port] = true;
         const auto result = transaction::setup<kMaiBytes, kAudioCoreBytes, stream_registers>(
             g_mai, g_hdmi, same_stream_link, settings);
         configured = result.status == operations::Status::complete;
@@ -645,13 +761,10 @@ bool start(const StreamFormat &format) noexcept {
         vlog("[pectin:audio] start rejected: HDMI%u sink state=0x%x\n", g_sink_port, sink_state);
         return false;
     }
-    uint32_t link[2];
-    if (!generation_sample::collect(sink_state, current_sink, link,
-            Sample{g_hdmi, kHotplug}, Sample{g_hdmi, kScheduler})) return false;
-    const auto &[hpd, sched] = link;
-    if ((hpd & 1u) == 0 || (sched & pectin::scheduler::mode_active) == 0) {
-        vlog("[pectin:audio] start rejected: inactive HDMI%u link, HPD=0x%08x SCHED=0x%08x\n", g_sink_port,
-             hpd, sched);
+    uint32_t link[1];
+    if (!generation_sample::collect(sink_state, current_sink, link, Sample{g_hdmi, kScheduler})) return false;
+    if ((link[0] & pectin::scheduler::mode_active) == 0) {
+        vlog("[pectin:audio] start rejected: inactive HDMI%u link, SCHED=0x%08x\n", g_sink_port, link[0]);
         return false;
     }
 
@@ -687,7 +800,7 @@ bool start(const StreamFormat &format) noexcept {
     }
     if (!enable_audio_clock()) return false;
     const uint32_t mai = g_mai.rd32(kMaiCtl);
-    if ((mai & kMaiEnable) != 0) {
+    if ((mai & kMaiEnable) != 0 && !g_mai_ours[g_sink_port]) {
         vlog("[pectin:audio] start rejected: HDMI%u MAI already enabled, CTL=0x%08x\n", g_sink_port, mai);
         restore_audio_clock();
         return false;
@@ -736,8 +849,9 @@ bool stop_transport() noexcept {
     if (stop_locked()) return true;
     // The timer is already cancelled. Let the engine leave its running state
     // when the transport is down, even if a packet still needs a retry.
+    // Without a link nothing plays, and the packet cannot be reached.
     if (g_dma_stuck || g_owned || !g_packet_return.pending() ||
-        (!g_enable_only && !g_quiesced)) return false;
+        (!g_enable_only && !g_quiesced && active_link(g_running_sink_state))) return false;
     vlog("[pectin:audio] transport stopped, packet return pending\n");
     return true;
 }

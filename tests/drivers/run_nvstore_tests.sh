@@ -145,5 +145,17 @@ reject "recorded PARTUUID not the GPT entry" disk.img "UUID is missing" ROOT_PAR
 cp disk.img c.img
 o=$(ROOT_PARTUUID=$P ROOT_RESOLVED=disk1s3:100000123 "$T" c.img 2>&1); chk "keystore verified against the actual BSD root" "$o" "keystore is on the startup disk of BSD root disk1s3 \(PARTUUID=$P\)"
 o=$(ROOT_PARTUUID=$P ROOT_RESOLVED=disk0s3:100000456 "$T" c.img 2>&1); chk "keystore flags a different BSD root" "$o" "ERROR: keystore was bound .* BSD root disk0s3 is a different IOMedia"
+# The note next to the images: the clock's start while an alarm is set.
+cp disk.img c.img
+o=$("$T" c.img save:1:61 note note:abc123 2>&1); chk "a new store has an empty note" "$o" "NOTE read 1 0$"
+o=$("$T" c.img note read:xrtC save:1:62 2>&1); chk "note survives a restart" "$o" "NOTE read 1 abc123"
+chk "note leaves the images alone" "$o" "READ xrtC: rc=0 .*fill=0x61"
+o=$("$T" c.img note read:xrtC 2>&1); chk "later keystore writes keep the note" "$o" "NOTE read 1 abc123"
+o=$(CRASH_AT_WRITE=1 "$T" c.img note:def456 2>&1); o=$("$T" c.img note read:xrtC 2>&1)
+chk "power loss while noting keeps a whole note" "$o" "NOTE read 1 (abc123|def456)$"
+chk "power loss while noting keeps the images" "$o" "fill=0x62"
+o=$(FAIL_AT_WRITE=1 "$T" c.img note:789 note 2>&1); chk "an I/O error is reported" "$o" "NOTE write 0"
+o=$(BA_pectin_nv=0 "$T" c.img note:789 note 2>&1); chk "no store, no note" "$o" "NOTE read 0 0"
+chk "no store, no note written" "$o" "NOTE write 0"
 rm -f t.img c.img
 echo "failures: $fails"; exit $fails

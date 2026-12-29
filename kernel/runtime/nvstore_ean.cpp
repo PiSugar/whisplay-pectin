@@ -88,7 +88,7 @@ struct MetaPage {
     uint32_t image_count;
     uint32_t flags;
     uint8_t key_check[16];
-    uint8_t reserved0[16];
+    uint8_t note[16]; /* zero from kernels that do not know it */
     MetaEntry entries[kMaxImages];
     uint8_t reserved1[kPageSize - 72u - sizeof(MetaEntry) * kMaxImages - 4u];
     uint32_t crc;
@@ -133,6 +133,7 @@ struct State {
     uint64_t root_media_id; /* registry ID of the startup IOMedia the store was verified on */
     char root_label[64];    /* how that IOMedia was selected (rd= name or PARTUUID=...) */
     ImageSet images;
+    uint8_t note[16];
 };
 
 State g_st;
@@ -270,6 +271,7 @@ void build_meta(MetaPage &m, uint64_t generation, const ImageSet &set) noexcept 
     m.slot_count = kSlotCount;
     m.image_count = set.count;
     mem_copy(m.key_check, g_st.key_check, sizeof(m.key_check));
+    mem_copy(m.note, g_st.note, sizeof(m.note));
     for (uint32_t i = 0; i < set.count; ++i) {
         m.entries[i].key = set.img[i].key;
         m.entries[i].slot = set.img[i].slot;
@@ -449,6 +451,7 @@ const char *open_store_locked(bool &persistent) noexcept {
             }
         }
         if (!why) {
+            mem_copy(g_st.note, m.note, sizeof(g_st.note));
             klog("[pectin:nv] loaded gen %llu (copy %d): %u image(s)\n", m.generation, used, g_st.images.count);
             for (uint32_t i = 0; i < g_st.images.count; ++i) {
                 const Image &im = g_st.images.img[i];
@@ -986,6 +989,30 @@ void verify_root(uint64_t root_media_id, const char *root_name) noexcept {
 
 bool is_persistent() noexcept {
     return __atomic_load_n(&g_st.mode, __ATOMIC_ACQUIRE) == static_cast<uint32_t>(Mode::Persistent);
+}
+
+bool read_note(void *out, uint32_t size) noexcept {
+    wait_decided();
+    IOLock *lk = store_lock();
+    if (!lk || size > sizeof(g_st.note)) return false;
+    platform::ScopedIoLock guard(lk);
+    if (mode_now() != Mode::Persistent) return false;
+    mem_copy(out, g_st.note, size);
+    return true;
+}
+
+bool write_note(const void *note, uint32_t size) noexcept {
+    IOLock *lk = store_lock();
+    if (!lk || size > sizeof(g_st.note)) return false;
+    platform::ScopedIoLock guard(lk);
+    if (mode_now() != Mode::Persistent || g_st.failed) return false;
+    uint8_t previous[sizeof(g_st.note)];
+    mem_copy(previous, g_st.note, sizeof(previous));
+    mem_zero(g_st.note, sizeof(g_st.note));
+    mem_copy(g_st.note, note, size);
+    if (commit_locked(g_st.images, -1) == kIOReturnSuccess) return true;
+    mem_copy(g_st.note, previous, sizeof(previous));
+    return false;
 }
 
 }  // namespace pectin::nvstore

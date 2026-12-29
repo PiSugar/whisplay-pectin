@@ -25,6 +25,9 @@
 #include "vma2_kpi.hpp"
 #include "block_io.hpp"
 #include "request.hpp"
+#include "cache.hpp"
+#include "power_plane.hpp"
+#include "queue.hpp"
 #include "vc_mailbox.hpp"
 
 namespace pectin::sdhci {
@@ -198,6 +201,14 @@ struct Controller {
     IOSimpleLock *irq_lock;
     IOService *irq_nub;
     const char *mode_name;
+
+    card::Functions functions;   /* the card's extension registers, while it queues */
+    card::Cache cache;           /* on only while it queues */
+    bool shutdown_notified;      /* macOS tells this driver before it powers off or restarts */
+    cq::Event queue_events;      /* from the interrupt handler, under irq_lock */
+    uint32_t queue_errors;       /* that the card reported to it, also under irq_lock */
+    bool queue_listening;        /* interrupts belong to the queue, under irq_lock */
+    bool queue_failed;           /* one error is enough: no queueing until the restart */
 };
 
 Controller g_ctl{};
@@ -340,6 +351,26 @@ int64_t sdhci_relay(bool enable) noexcept {
     return static_cast<int64_t>(x0);
 }
 
+/* irq_lock is also taken by the interrupt handler, so interrupts are off while it is held. */
+class IrqLock final {
+    const bool enabled;
+public:
+    IrqLock() noexcept : enabled(kpi_ml_set_interrupts_enabled(false)) { kpi_IOSimpleLockLock(g_ctl.irq_lock); }
+    IrqLock(const IrqLock &) = delete;
+    IrqLock &operator=(const IrqLock &) = delete;
+    ~IrqLock() {
+        kpi_IOSimpleLockUnlock(g_ctl.irq_lock);
+        (void)kpi_ml_set_interrupts_enabled(enabled);
+    }
+};
+
+/* The queue's worker thread sleeps on this. */
+bool g_worker_signal = false;
+void kick_worker_irq_locked() noexcept {
+    g_worker_signal = true;
+    (void)kpi_thread_wakeup_prim(&g_worker_signal, false, 0);
+}
+
 void sdhci_irq_handler(OSObject *, void *, IOService *, int) noexcept {
     if (!g_ctl.irq_lock) return;
     kpi_IOSimpleLockLock(g_ctl.irq_lock);
@@ -349,7 +380,18 @@ void sdhci_irq_handler(OSObject *, void *, IOService *, int) noexcept {
         g_ctl.cd_pending = true;
         (void)kpi_thread_wakeup_prim(&g_ctl.cd_chan, false, 0);
     }
-    if (g_ctl.wait_mask && (st & (g_ctl.wait_mask | 0x8000u)) != 0u) {
+    if (g_ctl.queue_listening) {
+        const auto event = cq::acknowledge(g_ctl.mmio, st);
+        g_ctl.queue_events.done |= event.done;
+        g_ctl.queue_errors |= event.errors;
+        if (event.failed) {
+            /* The worker takes over. Further errors would only repeat this one. */
+            g_ctl.queue_events.failed = true;
+            g_ctl.queue_errors |= cq::unlisten(g_ctl.mmio, g_ctl.cd_enabled ? kIntCdBits : 0u);
+            g_ctl.queue_listening = false;
+        }
+        if (event.done || event.failed) kick_worker_irq_locked();
+    } else if (g_ctl.wait_mask && (st & (g_ctl.wait_mask | 0x8000u)) != 0u) {
         g_ctl.wait_mask = 0u;
         g_ctl.mmio.wr32(kRegIntSigEn, g_ctl.cd_enabled ? kIntCdBits : 0u);
         (void)kpi_thread_wakeup_prim(&g_ctl.wait_chan, false, 0);
@@ -442,6 +484,39 @@ struct CardPort {
                 bytes[i + k] = uint8_t(value >> (8 * k));
         }
         __asm__ volatile("dsb sy" ::: "memory");
+    }
+    void send(const uint8_t *bytes, unsigned count) const noexcept {
+        for (unsigned i = 0; i < count; i += 4) {
+            uint32_t value;
+            __builtin_memcpy(&value, bytes + i, sizeof value);
+            g_ctl.mmio.wr32(command::data, value);
+        }
+    }
+
+    /* For the queue and the card's extension registers. */
+    uint32_t address() const noexcept { return g_ctl.rca; }
+    void reset() const noexcept { reset_lines(6); }
+    bool command(unsigned index, uint32_t parameter, uint32_t response, uint32_t *reply) noexcept {
+        return command::execute(g_ctl.mmio, *this, {index, parameter, response}, reply, nullptr);
+    }
+    bool data(command::Request request, uint32_t *reply, uint8_t *payload) noexcept {
+        return command::execute(g_ctl.mmio, *this, request, reply, payload);
+    }
+    /* Give the interrupts back to poll_int(). */
+    void single() const noexcept {
+        IrqLock guard;
+        g_ctl.queue_listening = false;
+        g_ctl.queue_errors |= cq::unlisten(g_ctl.mmio, g_ctl.cd_enabled ? kIntCdBits : 0u);
+    }
+    template<class Ready>
+    bool wait(uint64_t limit, Ready ready) const noexcept {
+        const Deadline end(limit);
+        for (uint32_t i = 0; !ready(); ++i) {
+            if (end.expired()) return false;
+            if (i < 50u) udelay(10u);
+            else kpi_IOSleep(1u);
+        }
+        return true;
     }
 };
 
@@ -742,34 +817,46 @@ bool transfer_attempts(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf)
 
 bool init_card_locked(bool skip_cd_detect) noexcept;
 
-/* AppleSDXC's StepDownClockSpeed: set the same card up again one speed lower, with up to five
- * tries. A different card answering is left to card detection. */
-bool step_down_locked() noexcept {
-    const unsigned next = bus::slower(g_ctl.active_mhz);
-    if (!next) return false;
+/* Set the same card up again, with up to five tries. A different card answering is left to card
+ * detection. */
+bool restart_card_locked() noexcept {
+    if (g_ctl.cache.unsaved || g_ctl.cache.lost) {
+        /* The power stays on, as finished writes may be in the card's cache alone. */
+        g_ctl.cache.lost = true;
+        __atomic_store_n(&g_ctl.online, false, __ATOMIC_RELEASE);
+        return false;
+    }
     uint32_t cid[4];
     for (uint32_t i = 0; i < 4u; ++i) cid[i] = g_ctl.cid[i];
     const uint64_t blocks = g_ctl.block_count;
     const bool read_only = g_ctl.read_only;
-    klog("[pectin:sd] %llu of %llu commands failed at %u MHz -> stepping down to %u MHz\n",
-         static_cast<unsigned long long>(g_ctl.health.failures),
-         static_cast<unsigned long long>(g_ctl.health.commands), g_ctl.active_mhz, next);
     g_ctl.recovering = true;
-    g_ctl.speed_limit = next;
     bool ok = false;
     for (uint32_t attempt = 0; attempt < 5u && !ok; ++attempt) {
         if (g_ctl.cd_enabled && card_physically_absent_fast()) break;
         ok = init_card_locked(true);
     }
     g_ctl.recovering = false;
+    if (ok) g_ctl.cache = {};
     for (uint32_t i = 0; ok && i < 4u; ++i) ok = cid[i] == g_ctl.cid[i];
     ok = ok && blocks == g_ctl.block_count;
     g_ctl.read_only = read_only;
     if (!ok) {
         __atomic_store_n(&g_ctl.online, false, __ATOMIC_RELEASE);
-        klog("[pectin:sd] card did not come back at %u MHz -> offline\n", next);
+        klog("[pectin:sd] card did not come back -> offline\n");
     }
     return ok;
+}
+
+/* AppleSDXC's StepDownClockSpeed: set the same card up again one speed lower. */
+bool step_down_locked() noexcept {
+    const unsigned next = bus::slower(g_ctl.active_mhz);
+    if (!next) return false;
+    klog("[pectin:sd] %llu of %llu commands failed at %u MHz -> stepping down to %u MHz\n",
+         static_cast<unsigned long long>(g_ctl.health.failures),
+         static_cast<unsigned long long>(g_ctl.health.commands), g_ctl.active_mhz, next);
+    g_ctl.speed_limit = next;
+    return restart_card_locked();
 }
 
 bool transfer(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf) noexcept {
@@ -1184,6 +1271,460 @@ bool init_card_locked(bool skip_cd_detect) noexcept {
 }
 
 /* =========================================================================
+ * Requests: one at a time (direct path) or through the card's queue
+ * ========================================================================= */
+/* The buffer's memory, if the controller can transfer straight to or from all of it. */
+uint32_t direct_segments(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, bool write,
+                         Segment (&segs)[kMaxAdmaDescs]) noexcept {
+    uint32_t count = 0u;
+    for (uint64_t off = 0u; off < bytes;) {
+        if (count >= kMaxAdmaDescs) return 0u;
+        IOByteCount slen = 0u;
+        const uint64_t spa = storage::segment(buffer, offset + off, &slen);
+        if (!spa || !slen || !storage::direct(spa, write)) return 0u;
+        if (slen > bytes - off) slen = bytes - off;
+        segs[count++] = {spa, static_cast<uint32_t>(slen)};
+        off += slen;
+    }
+    return count;
+}
+
+bool card_ready(uint32_t generation) noexcept {
+    return generation && generation == __atomic_load_n(&g_ctl.active_gen, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_ctl.ejected, __ATOMIC_ACQUIRE);
+}
+
+/* The direct path. `skip` blocks of the request are already done. */
+storage::Progress move_locked(uint32_t generation, IOMemoryDescriptor *buffer, uintptr_t buf_va, uint64_t block,
+                              uint64_t skip, uint64_t count, bool write) noexcept {
+    const uint64_t base = skip * kBlockSize;
+    auto copy = [&](uint64_t offset, uint64_t bytes) {
+        const auto copied = write
+            ? kpi_IOMemoryDescriptor_readBytes(buffer, base + offset, g_ctl.bounce, bytes)
+            : kpi_IOMemoryDescriptor_writeBytes(buffer, base + offset, g_ctl.bounce, bytes);
+        return copied == bytes;
+    };
+    auto card = [&](uint64_t sector, uint32_t sectors) {
+        return transfer(sector, sectors, !write, g_ctl.bounce);
+    };
+    return storage::issue(block + skip, count - skip, kBlockSize, g_ctl.capacity.blocks(), [&](storage::Chunk chunk) {
+        if (!card_ready(generation)) return false;
+        if (g_ctl.use_adma2 && buf_va) {
+            Segment segs[kMaxAdmaDescs];
+            const uint32_t seg_count = direct_segments(buffer, base + chunk.offset, chunk.bytes, write, segs);
+            if (seg_count > 0u &&
+                transfer_adma2_once(chunk.lba, chunk.blocks, !write, segs, seg_count,
+                                    reinterpret_cast<void *>(buf_va + static_cast<uintptr_t>(base + chunk.offset)))) {
+                return true;
+            }
+        }
+        return storage::buffered(chunk, write, copy, card);
+    });
+}
+
+struct Command : queue::Request {
+    IOMemoryDescriptor *buffer = nullptr;
+    IOMemoryMap *map = nullptr;
+    uintptr_t va = 0;
+    uint32_t generation = 0;
+    IOStorageCompletion completion{};
+    Command *spare = nullptr;
+};
+
+struct QueuePort {
+    static constexpr uint32_t task_blocks = kDmaBufBytes / kBlockSize;
+
+    IOLock *guard;
+    uint32_t changed;             /* threads in sleep() wait on its address */
+    uint64_t thread;              /* the worker */
+
+    /* The task list, followed by one table of transfer descriptors per task. */
+    cq::Slot *list;
+    uint64_t list_pa;
+    cq::Piece *tables[queue::slots];
+    uint64_t tables_pa[queue::slots];
+
+    /* For buffers the controller can't reach directly, one request at a time. */
+    IOMemoryDescriptor *bounce;
+    uint8_t *bounce_va;
+    bool bounce_taken;
+
+    Command commands[2u * queue::slots];
+    Command *spare;
+    bool ready;
+
+    /* XNU keeps the current thread in TPIDR_EL1. */
+    static uint64_t current() noexcept {
+        uint64_t value;
+        __asm__ volatile("mrs %0, tpidr_el1" : "=r"(value));
+        return value;
+    }
+    static uint64_t deadline(uint64_t us) noexcept {
+        const uint64_t at = now();
+        uint64_t delta = 0;
+        kpi_nanoseconds_to_absolutetime((us > at ? us - at : 0u) * 1000ULL, &delta);
+        return kpi_mach_absolute_time() + delta;
+    }
+
+    static uint64_t now() noexcept { return now_usec(); }
+    bool worker() const noexcept { return thread == current(); }
+    void lock() noexcept { kpi_IOLockLock(guard); }
+    void unlock() noexcept { kpi_IOLockUnlock(guard); }
+    void sleep(uint64_t until) noexcept {
+        (void)kpi_IOLockSleepDeadline(guard, &changed, deadline(until), kThreadUnint);
+    }
+    void wake() noexcept { kpi_IOLockWakeup(guard, &changed, false); }
+    static void own() noexcept { kpi_IOLockLock(g_ctl.lock); }
+    static void disown() noexcept { kpi_IOLockUnlock(g_ctl.lock); }
+
+    static void kick() noexcept {
+        IrqLock guard;
+        kick_worker_irq_locked();
+    }
+    /* 0 waits for a kick alone. */
+    static void nap(uint64_t until) noexcept {
+        int waiting = 0;
+        {
+            const uint64_t end = until ? deadline(until) : 0u;
+            IrqLock guard;
+            if (!g_worker_signal) waiting = kpi_assert_wait_deadline(&g_worker_signal, kThreadUnint, end);
+            g_worker_signal = false;
+        }
+        if (waiting == kThreadWaiting) (void)kpi_thread_block(nullptr);
+    }
+    static cq::Event take() noexcept {
+        IrqLock guard;
+        const auto event = g_ctl.queue_events;
+        g_ctl.queue_events = {};
+        return event;
+    }
+
+    static void active(bool value) noexcept { led::sd_request(value); }
+    /* Another card may have taken the slot since the client's request came in. */
+    static bool admits(const queue::Request &request) noexcept {
+        return card_ready(static_cast<const Command &>(request).generation);
+    }
+
+    void start(unsigned slot, queue::Request &request) noexcept {
+        const auto &r = static_cast<Command &>(request);
+        Segment segs[kMaxAdmaDescs];
+        const uint32_t bytes = r.running * static_cast<uint32_t>(kBlockSize);
+        /* direct_request() has seen the same buffer, which is wired until the request ends. */
+        const uint32_t count = direct_segments(r.buffer, r.done * kBlockSize, bytes, r.write, segs);
+        const auto used = describe(tables[slot], kMaxAdmaDescs, segs, count, bytes);
+        if (r.write) __atomic_store_n(&g_ctl.cache.unsaved, true, __ATOMIC_RELEASE);
+        list[slot] = cq::task(r.lba + r.done, r.running, r.write, tables_pa[slot]);
+        cpu_cache_clean_inv(tables[slot], used * sizeof(cq::Piece));
+        cpu_cache_clean_inv(&list[slot], sizeof list[slot]);
+        g_ctl.mmio.wr32(cq::doorbell, 1u << slot);
+    }
+
+    /* What the card has reported to the controller. */
+    static uint32_t errors() noexcept {
+        IrqLock guard;
+        const auto seen = g_ctl.queue_errors;
+        g_ctl.queue_errors = 0u;
+        return seen;
+    }
+
+    void run() noexcept {
+        cq::enable(g_ctl.mmio, list_pa, g_ctl.rca >> 16);
+        IrqLock guard;
+        g_ctl.queue_events = {};
+        g_ctl.queue_listening = true;
+        cq::listen(g_ctl.mmio, g_ctl.cd_enabled ? kIntCdBits : 0u);
+    }
+    static bool halt() noexcept {
+        CardPort port;
+        const bool ok = cq::halt(g_ctl.mmio, port, 500000u);
+        port.single();
+        g_ctl.cache.saw(errors());
+        return ok;
+    }
+    static void abandon() noexcept {
+        CardPort port;
+        cq::abandon(g_ctl.mmio, port);
+    }
+
+    /* Leave queue mode and the cache. The clock goes down first, as the speed may be what failed. */
+    static bool leave(bool answers) noexcept {
+        CardPort port;
+        g_ctl.mmio.wr16(kRegHostCtl2_16, g_ctl.mmio.rd16(kRegHostCtl2_16) & ~kHc2TunedClk);
+        (void)set_clock(25000000u);
+        if (!answers) answers = card::stop(g_ctl.mmio, port, g_ctl.cache, 0u);
+        switch (card::leave(port, g_ctl.functions.performance, g_ctl.cache, answers)) {
+        case card::After::single:
+            if (set_clock(g_ctl.active_mhz * 1000000u) &&
+                (!g_ctl.uhs_1v8 || g_ctl.active_mhz < 100u || execute_tuning(nullptr))) return true;
+            break;
+        case card::After::restart:
+            break;
+        case card::After::lost:
+            __atomic_store_n(&g_ctl.online, false, __ATOMIC_RELEASE);
+            klog("[pectin:sd] the card did not confirm that it saved its cache -> offline until it is replaced\n");
+            return false;
+        }
+        return restart_card_locked();
+    }
+
+    /* After an error. Returns whether the card takes single transfers again. */
+    static bool stop() noexcept {
+        CardPort port;
+        if (g_ctl.cd_enabled && card_physically_absent_fast()) {
+            abandon();
+            return false;
+        }
+        g_ctl.queue_failed = true;
+        klog("[pectin:sd] command queue failed (task error 0x%08x) -> one request at a time until the restart\n",
+             g_ctl.mmio.rd32(cq::error_task));
+        return leave(card::stop(g_ctl.mmio, port, g_ctl.cache, errors()));
+    }
+
+    static bool retry(queue::Request &request) noexcept {
+        const auto &r = static_cast<Command &>(request);
+        const auto result = move_locked(r.generation, r.buffer, r.va, r.lba, r.done, r.blocks, r.write);
+        request.done += result.bytes / kBlockSize;
+        return result.complete;
+    }
+
+    /* Release what a request holds and tell its client. */
+    void complete(queue::Request &request) noexcept {
+        auto &r = static_cast<Command &>(request);
+        const uint64_t bytes = r.done * kBlockSize;
+        if (!r.write && bytes) cpu_cache_clean_inv(reinterpret_cast<void *>(r.va), bytes);
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(r.map));
+        auto completion = r.completion;
+        const auto status = r.ok ? kIOReturnSuccess : kIOReturnIOError;
+        if (!r.waited) release(r);
+        complete_storage(&completion, status, bytes);
+    }
+
+    void release(Command &r) noexcept {
+        lock();
+        r.spare = spare;
+        spare = &r;
+        unlock();
+    }
+
+    Command *allocate() noexcept {
+        lock();
+        auto *r = spare;
+        if (r) spare = r->spare;
+        unlock();
+        if (r) *r = Command{};
+        return r;
+    }
+};
+
+constinit QueuePort g_queue_port{};
+constinit queue::Queue<QueuePort> g_queue{g_queue_port};
+
+void queue_worker(void *) {
+    g_queue_port.thread = QueuePort::current();
+    for (;;) {
+        g_queue.serve();
+        QueuePort::nap(g_queue.rest());
+    }
+}
+
+/* Whether each task of the request can use its memory directly. */
+bool direct_request(IOMemoryDescriptor *buffer, uint64_t count, bool write) noexcept {
+    const uint64_t bytes = count * kBlockSize;
+    for (uint64_t offset = 0u; offset < bytes; offset += kDmaBufBytes) {
+        Segment segs[kMaxAdmaDescs];
+        const uint64_t part = bytes - offset < kDmaBufBytes ? bytes - offset : kDmaBufBytes;
+        const uint32_t segments = direct_segments(buffer, offset, part, write, segs);
+        /* describe() splits what is longer than 64 KiB. */
+        if (!segments || segments + part / 65536u > kMaxAdmaDescs) return false;
+        /* Others may write to the rest of a cache line while the card fills its part. */
+        for (uint32_t i = 0; !write && i < segments; ++i)
+            if (!storage::direct(segs[i].bytes, false)) return false;
+    }
+    return true;
+}
+
+/* One chunk through the queue's bounce buffer, which the caller holds. The card may stop queueing
+ * at any time. */
+bool bounced_transfer(uint32_t generation, uint64_t lba, uint32_t blocks, bool write) noexcept {
+    auto &port = g_queue_port;
+    if (!card_ready(generation)) return false;
+    const uint64_t bytes = blocks * kBlockSize;
+    Command r;
+    r.lba = lba;
+    r.blocks = blocks;
+    r.write = write;
+    r.waited = true;
+    r.buffer = port.bounce;
+    r.va = reinterpret_cast<uintptr_t>(port.bounce_va);
+    r.generation = generation;
+    cpu_cache_clean_inv(port.bounce_va, bytes);
+    if (g_queue.submit(r)) {
+        g_queue.await(r);
+        if (!write) cpu_cache_clean_inv(port.bounce_va, bytes);
+        return r.ok;
+    }
+    platform::ScopedIoLock owner(g_ctl.lock);
+    return move_locked(generation, r.buffer, r.va, lba, 0u, blocks, write).complete;
+}
+
+/* `copy` moves bytes between the client's memory and the bounce buffer. */
+template<class Copy>
+storage::Progress bounced_request(uint32_t generation, uint64_t block, uint64_t count, bool write, Copy copy) noexcept {
+    g_queue.acquire(g_queue_port.bounce_taken);
+    const auto result = storage::issue(block, count, kBlockSize, QueuePort::task_blocks, [&](storage::Chunk chunk) {
+        return storage::buffered(chunk, write, copy, [&](uint64_t lba, uint32_t blocks) {
+            return bounced_transfer(generation, lba, blocks, write);
+        });
+    });
+    g_queue.release(g_queue_port.bounce_taken);
+    return result;
+}
+
+/* doAsyncReadWrite for a card that queues. False when it doesn't, or no longer. */
+bool queue_request(uint32_t generation, IOMemoryDescriptor *buffer, uint64_t block, uint64_t count, bool write,
+                   IOStorageCompletion *completion) noexcept {
+    IOMemoryMap *map = kpi_IOMemoryDescriptor_map(buffer, 0u);
+    const uintptr_t va = map ? kpi_IOMemoryMap_getVirtualAddress(map) : 0u;
+    if (!va || !direct_request(buffer, count, write)) {
+        if (map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
+        const auto result = bounced_request(generation, block, count, write, [&](uint64_t offset, uint64_t bytes) {
+            auto *memory = g_queue_port.bounce_va;
+            return bytes == (write ? kpi_IOMemoryDescriptor_readBytes(buffer, offset, memory, bytes)
+                                   : kpi_IOMemoryDescriptor_writeBytes(buffer, offset, memory, bytes));
+        });
+        complete_storage(completion, result.complete ? kIOReturnSuccess : kIOReturnIOError, result.bytes);
+        return true;
+    }
+
+    /* With every command in use, this thread waits for its own request. */
+    Command own;
+    Command *r = g_queue_port.allocate();
+    if (!r) {
+        r = &own;
+        r->waited = true;
+    }
+    r->lba = block;
+    r->blocks = count;
+    r->write = write;
+    r->buffer = buffer;
+    r->map = map;
+    r->va = va;
+    r->generation = generation;
+    r->completion = *completion;
+    cpu_cache_clean_inv(reinterpret_cast<void *>(va), count * kBlockSize);
+    if (!g_queue.submit(*r)) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
+        if (r != &own) g_queue_port.release(*r);
+        return false;
+    }
+    if (r == &own) {
+        g_queue.await(own);
+        g_queue_port.complete(own);
+    }
+    return true;
+}
+
+bool setup_queue_memory() noexcept {
+    auto &port = g_queue_port;
+    if (port.ready) return true;
+    constexpr uint32_t table_bytes = kMaxAdmaDescs * sizeof(cq::Piece), tables_per_page = kHostPageSize / table_bytes;
+    static_assert(!(kHostPageSize % table_bytes) && queue::slots * sizeof(cq::Slot) <= kHostPageSize);
+    constexpr uint32_t pages = 1u + queue::slots / tables_per_page;
+    auto *tables = kpi_IOBufferMemoryDescriptor_withOptions(kIODirectionInOut, pages * kHostPageSize, kHostPageSize);
+    auto *bounce = kpi_IOBufferMemoryDescriptor_withOptions(kIODirectionInOut, kDmaBufBytes, kHostPageSize);
+    port.guard = port.guard ? port.guard : kpi_IOLockAlloc();
+    auto *md = reinterpret_cast<IOMemoryDescriptor *>(tables);
+    port.bounce = reinterpret_cast<IOMemoryDescriptor *>(bounce);
+    bool ok = tables && bounce && port.guard &&
+              kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) == kIOReturnSuccess &&
+              kpi_IOGeneralMemoryDescriptor_prepare(port.bounce, kIODirectionInOut) == kIOReturnSuccess;
+    if (ok) {
+        auto *va = static_cast<uint8_t *>(kpi_IOBufferMemoryDescriptor_getBytesNoCopy(tables));
+        port.bounce_va = static_cast<uint8_t *>(kpi_IOBufferMemoryDescriptor_getBytesNoCopy(bounce));
+        ok = va && port.bounce_va;
+        for (uint32_t page = 0; ok && page < pages; ++page) {
+            IOByteCount length = 0;
+            const uint64_t pa = kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(md, page * kHostPageSize, &length, 0u);
+            ok = pa && length >= kHostPageSize;
+            uint8_t *start = va + page * kHostPageSize;
+            if (!page) {
+                port.list = reinterpret_cast<cq::Slot *>(start);
+                port.list_pa = pa;
+                continue;
+            }
+            for (uint32_t i = 0; i < tables_per_page; ++i) {
+                const uint32_t slot = (page - 1u) * tables_per_page + i;
+                port.tables[slot] = reinterpret_cast<cq::Piece *>(start + i * table_bytes);
+                port.tables_pa[slot] = pa + i * table_bytes;
+            }
+        }
+    }
+    port.spare = nullptr;
+    for (auto &r : port.commands) {
+        r.spare = port.spare;
+        port.spare = &r;
+    }
+    port.ready = ok && kpi_IOCreateThread(queue_worker, nullptr);
+    if (!port.ready) {
+        if (tables) kpi_OSObject_release(reinterpret_cast<const OSObject *>(tables));
+        if (bounce) kpi_OSObject_release(reinterpret_cast<const OSObject *>(bounce));
+    }
+    return port.ready;
+}
+
+/* Write everything to the card and take it offline, so that it can lose power. False when that
+ * can't be confirmed. */
+bool retire_card_locked() noexcept {
+    CardPort port;
+    if (!card::retire(g_queue, port, g_ctl.functions, g_ctl.cache)) return false;
+    __atomic_store_n(&g_ctl.online, false, __ATOMIC_RELEASE);
+    g_ctl.cache = {};
+    power_off_slot_locked();
+    return true;
+}
+
+void sdxc_systemWillShutdown(void *self, uint32_t specifier) noexcept {
+    if (power::stopping(specifier) && g_ctl.lock) {
+        platform::ScopedIoLock owner(g_ctl.lock);
+        if (g_ctl.cache.on)
+            klog("[pectin:sd] shutdown: card cache %s\n", retire_card_locked() ? "saved" : "NOT saved");
+    }
+    kpi_IOService_systemWillShutdown(static_cast<IOService *>(self), specifier);
+}
+
+/* Let the card work on several requests at once, if it can and may. */
+void start_queue() noexcept {
+    if (!g_ctl.lock || !g_ctl.irq_enabled || !g_ctl.sdxc_ctrl ||
+        !card::may_queue(bootdev::sd_queueing(), card::Identity(g_ctl.cid))) return;
+    /* Without this, a shutdown could lose what is in the cache. */
+    if (!g_ctl.shutdown_notified && !(g_ctl.shutdown_notified = power::join(g_ctl.sdxc_ctrl))) {
+        klog("[pectin:sd] not in the power plane: no command queue\n");
+        return;
+    }
+    platform::ScopedIoLock owner(g_ctl.lock);
+    /* SCR bit 34: the card has CMD48 and CMD49. */
+    if (g_queue.queueing() || g_ctl.queue_failed || !g_ctl.use_adma2 || !g_ctl.sdhc || !g_ctl.has_scr ||
+        !(g_ctl.scr[3] & 4u) || !card_ready(__atomic_load_n(&g_ctl.active_gen, __ATOMIC_ACQUIRE)) ||
+        g_ctl.block_count > 1ULL << 32) return;
+
+    CardPort port;
+    auto &buffer = *reinterpret_cast<uint8_t (*)[2][card::page]>(g_ctl.bounce);
+    const auto found = card::inspect(port, buffer);
+    if (!found.tasks || !setup_queue_memory()) return;
+    g_ctl.functions = found.functions;
+    if (!card::enter(port, found.functions.performance, g_ctl.cache)) {
+        klog("[pectin:sd] the card did not turn on its cache and command queue\n");
+        g_ctl.queue_failed = true;
+        (void)QueuePort::leave(true);
+        return;
+    }
+    (void)QueuePort::errors();   /* from a previous card */
+    g_queue_port.run();
+    g_queue.open(found.tasks);
+    klog("[pectin:sd] command queue on (%u reads and 1 write at once)\n", found.tasks - 1u);
+}
+
+/* =========================================================================
  * IOBlockStorageDevice virtual method implementations
  * ========================================================================= */
 const OSMetaClass *mc_getMetaClass(const void *) noexcept { return g_meta.as_meta(); }
@@ -1196,9 +1737,11 @@ IOReturn blk_doEjectMedia(void *self) noexcept {
     kpi_IOLockLock(g_ctl.lock);
     const bool active = is_active_instance(self);
     if (active) {
+        if (!retire_card_locked()) {
+            kpi_IOLockUnlock(g_ctl.lock);
+            return kIOReturnIOError;
+        }
         __atomic_store_n(&g_ctl.ejected, true, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_ctl.online, false, __ATOMIC_RELEASE);
-        power_off_slot_locked();
     }
     kpi_IOLockUnlock(g_ctl.lock);
     if (active) {
@@ -1216,11 +1759,23 @@ uint32_t blk_doGetFormatCapacities(const void *self, uint64_t *capacities, uint3
 }
 
 IOReturn blk_doLockUnlockMedia(void *, bool) noexcept { return kIOReturnUnsupported; }
+
+/* Without a cache, a write has reached the card's flash once it has finished. */
+bool save_cache_locked() noexcept {
+    CardPort port;
+    return card::save(g_queue, port, g_ctl.functions.performance, g_ctl.cache) &&
+           __atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE);
+}
+
 IOReturn blk_doSynchronizeCache(void *self) noexcept {
+    /* Read first: when the card goes away, the disk goes offline before the cache counts as off. */
+    const bool cached = __atomic_load_n(&g_ctl.cache.on, __ATOMIC_ACQUIRE);
     if (!is_active_instance(self) || !__atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE)) {
         return kIOReturnNotReady;
     }
-    return kIOReturnSuccess;
+    if (!cached) return kIOReturnSuccess;
+    platform::ScopedIoLock owner(g_ctl.lock);
+    return is_active_instance(self) && save_cache_locked() ? kIOReturnSuccess : kIOReturnIOError;
 }
 IOReturn blk_doSynchronize(void *self, uint64_t, uint64_t, uint32_t) noexcept {
     return blk_doSynchronizeCache(self);
@@ -1297,7 +1852,7 @@ IOReturn blk_reportWriteProtection(void *, bool *out) noexcept {
 
 IOReturn blk_getWriteCacheState(void *, bool *out) noexcept {
     if (!out) return kIOReturnBadArgument;
-    *out = false;
+    *out = g_ctl.cache.on;
     return kIOReturnSuccess;
 }
 
@@ -1316,16 +1871,30 @@ IOReturn blk_doAsyncReadWrite(void *self, IOMemoryDescriptor *buffer, uint64_t b
         return kIOReturnBadArgument;
     }
 
-    kpi_IOLockLock(g_ctl.lock);
-    if (!is_active_instance(self) || !__atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&g_ctl.ejected, __ATOMIC_ACQUIRE)) {
-        kpi_IOLockUnlock(g_ctl.lock);
-        return kIOReturnOffline;
+    const bool write = dir == kIODirectionOut;
+    const uint32_t generation = __atomic_load_n(instance_gen_ref(self), __ATOMIC_ACQUIRE);
+    for (;;) {
+        const bool queueing = g_queue.queueing();
+        if (!queueing) kpi_IOLockLock(g_ctl.lock);
+        IOReturn refused = kIOReturnSuccess;
+        if (!card_ready(generation)) refused = kIOReturnOffline;
+        else if (block >= g_ctl.block_count || count > g_ctl.block_count - block) refused = kIOReturnBadArgument;
+        const bool locked_write = refused == kIOReturnSuccess && write && g_ctl.read_only;
+        if (refused != kIOReturnSuccess || locked_write) {
+            if (!queueing) kpi_IOLockUnlock(g_ctl.lock);
+            if (locked_write) complete_storage(completion, kIOReturnLockedWrite, 0u);
+            return refused;
+        }
+        if (queueing) {
+            if (queue_request(generation, buffer, block, count, write, completion)) return kIOReturnSuccess;
+        } else if (g_queue.queueing()) {
+            /* It was turned on while this thread waited for the card. */
+            kpi_IOLockUnlock(g_ctl.lock);
+        } else {
+            break;
+        }
     }
-    if (block >= g_ctl.block_count || count > g_ctl.block_count - block) {
-        kpi_IOLockUnlock(g_ctl.lock);
-        return kIOReturnBadArgument;
-    }
+
     static uint32_t s_io_logs = 0;
     if (s_io_logs < 6u) {
         s_io_logs++;
@@ -1333,50 +1902,10 @@ IOReturn blk_doAsyncReadWrite(void *self, IOMemoryDescriptor *buffer, uint64_t b
              s_io_logs, dir, static_cast<unsigned long long>(block),
              static_cast<unsigned long long>(count));
     }
-    if (dir == kIODirectionOut && g_ctl.read_only) {
-        kpi_IOLockUnlock(g_ctl.lock);
-        complete_storage(completion, kIOReturnLockedWrite, 0u);
-        return kIOReturnSuccess;
-    }
 
-    const bool write = dir == kIODirectionOut;
     IOMemoryMap *buf_map = g_ctl.use_adma2 ? kpi_IOMemoryDescriptor_map(buffer, 0u) : nullptr;
     const uintptr_t buf_va = buf_map ? kpi_IOMemoryMap_getVirtualAddress(buf_map) : 0u;
-    auto copy = [&](uint64_t offset, uint64_t bytes) {
-        const auto copied = write
-            ? kpi_IOMemoryDescriptor_readBytes(buffer, offset, g_ctl.bounce, bytes)
-            : kpi_IOMemoryDescriptor_writeBytes(buffer, offset, g_ctl.bounce, bytes);
-        return copied == bytes;
-    };
-    auto card = [&](uint64_t sector, uint32_t sectors) {
-        return transfer(sector, sectors, !write, g_ctl.bounce);
-    };
-    const auto result = storage::issue(block, count, kBlockSize, g_ctl.capacity.blocks(), [&](storage::Chunk chunk) {
-        if (!is_active_instance(self) || !__atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&g_ctl.ejected, __ATOMIC_ACQUIRE)) return false;
-        if (g_ctl.use_adma2 && buf_va) {
-            Segment segs[kMaxAdmaDescs];
-            uint32_t seg_count = 0u;
-            uint64_t off = 0u;
-            bool direct_ok = true;
-            while (off < chunk.bytes) {
-                if (seg_count >= kMaxAdmaDescs) { direct_ok = false; break; }
-                IOByteCount slen = 0u;
-                const uint64_t spa = storage::segment(buffer, chunk.offset + off, &slen);
-                if (!spa || !slen || !storage::direct(spa, write)) { direct_ok = false; break; }
-                const uint64_t rem = chunk.bytes - off;
-                if (slen > rem) slen = rem;
-                segs[seg_count++] = {spa, static_cast<uint32_t>(slen)};
-                off += slen;
-            }
-            if (direct_ok && seg_count > 0u &&
-                transfer_adma2_once(chunk.lba, chunk.blocks, !write, segs, seg_count,
-                                    reinterpret_cast<void *>(buf_va + static_cast<uintptr_t>(chunk.offset)))) {
-                return true;
-            }
-        }
-        return storage::buffered(chunk, write, copy, card);
-    });
+    const auto result = move_locked(generation, buffer, buf_va, block, 0u, count, write);
     if (buf_map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(buf_map));
     kpi_IOLockUnlock(g_ctl.lock);
     complete_storage(completion, result.complete ? kIOReturnSuccess : kIOReturnIOError, result.bytes);
@@ -1544,6 +2073,7 @@ static void ensure_reader_nodes() noexcept {
     set_vslot(g_sdxc_vptr, kpi::kSlotDtorD1, dtor_noop);
     set_vslot(g_sdxc_vptr, kpi::kSlotDtorD0, dtor_noop);
     set_vslot(g_sdxc_vptr, kpi::kSlotGetMetaClass, sdxc_getMetaClass);
+    set_vslot(g_sdxc_vptr, kpi::kSlotSystemWillShutdown, sdxc_systemWillShutdown);
     set_vslot(g_slot_vptr, kpi::kSlotDtorD1, dtor_noop);
     set_vslot(g_slot_vptr, kpi::kSlotDtorD0, dtor_noop);
     set_vslot(g_slot_vptr, kpi::kSlotGetMetaClass, slot_getMetaClass);
@@ -1821,6 +2351,7 @@ static void hotplug_monitor_thread(void *) {
 
             if (init_ok) {
                 if (publish_block_device()) {
+                    start_queue();
                     card_in = true;
                     failed_insert = false;
                 } else {
@@ -2021,6 +2552,9 @@ static void unpublish_block_device(const char *reason) noexcept {
     if (old) {
         __atomic_store_n(instance_gen_ref(old), 0u, __ATOMIC_RELEASE);
     }
+    g_queue.close();
+    __atomic_store_n(&g_ctl.cache.on, false, __ATOMIC_RELEASE);
+    g_ctl.cache = {};   /* the card is gone */
     power_off_slot_locked();
     g_ctl.block_count = 0ULL;
     g_ctl.capacity_bytes = 0ULL;
@@ -2047,6 +2581,7 @@ void root_device_resolved() noexcept {
     }
 
     setup_sdhci_irq();
+    start_queue();
     int hp = 1;
     kpi_PE_parse_boot_argn("pectin_sdhci_hotplug", &hp, sizeof(hp));
     if (!hp || !g_ctl.hw_ready || g_ctl.is_root_card) return;
@@ -2083,16 +2618,32 @@ bool raw_disk_for_provider(const IORegistryEntry *provider, RawDiskRef &ref) noe
 static bool raw_io(const RawDiskRef &ref, uint64_t lba, uint32_t n,
                    void *output, const void *input) noexcept {
     if (!g_ctl.lock || !n || (!output && !input)) return false;
-    platform::ScopedIoLock guard(g_ctl.lock);
-    if (!live_card(ref.attach_gen) || lba >= g_ctl.block_count || n > g_ctl.block_count - lba) return false;
+    const auto usable = [&] {
+        return live_card(ref.attach_gen) && lba < g_ctl.block_count && n <= g_ctl.block_count - lba;
+    };
+    if (g_queue.queueing()) {
+        auto *memory = g_queue_port.bounce_va;
+        return usable() && bounced_request(ref.attach_gen, lba, n, input != nullptr, [&](uint64_t offset, uint64_t bytes) {
+            if (input) mem_copy(memory, static_cast<const uint8_t *>(input) + offset, bytes);
+            else mem_copy(static_cast<uint8_t *>(output) + offset, memory, bytes);
+            return true;
+        }).complete;
+    }
+    kpi_IOLockLock(g_ctl.lock);
+    if (g_queue.queueing()) {
+        kpi_IOLockUnlock(g_ctl.lock);
+        return raw_io(ref, lba, n, output, input);
+    }
     // A full keystore slot can exceed the programmed-I/O buffer.
-    return storage::issue(lba, n, kBlockSize, g_ctl.capacity.blocks(), [&](storage::Chunk chunk) {
+    const bool ok = usable() && storage::issue(lba, n, kBlockSize, g_ctl.capacity.blocks(), [&](storage::Chunk chunk) {
         if (!live_card(ref.attach_gen)) return false;
         if (input) mem_copy(g_ctl.bounce, static_cast<const uint8_t *>(input) + chunk.offset, chunk.bytes);
         if (!transfer(chunk.lba, chunk.blocks, output != nullptr, g_ctl.bounce)) return false;
         if (output) mem_copy(static_cast<uint8_t *>(output) + chunk.offset, g_ctl.bounce, chunk.bytes);
         return true;
     }).complete;
+    kpi_IOLockUnlock(g_ctl.lock);
+    return ok;
 }
 
 bool raw_read(const RawDiskRef &ref, uint64_t lba, uint32_t n, void *data) noexcept {
@@ -2104,10 +2655,11 @@ bool raw_write(const RawDiskRef &ref, uint64_t lba, uint32_t n, const void *data
 }
 
 bool raw_sync_cache(const RawDiskRef &ref) noexcept {
-    // No write cache is enabled. Both transfer paths wait for data inhibit to clear.
     if (!g_ctl.lock) return false;
     platform::ScopedIoLock guard(g_ctl.lock);
-    return live_card(ref.attach_gen) && wait_inhibit(0x02u, 1000u);
+    if (!live_card(ref.attach_gen) || !save_cache_locked()) return false;
+    /* A queueing card is done with everything that was reported as finished. */
+    return g_queue.queueing() || wait_inhibit(0x02u, 1000u);
 }
 
 }  // namespace pectin::sdhci

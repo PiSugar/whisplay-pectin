@@ -23,3 +23,9 @@ xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g \
     -Idrivers/display -Idrivers/audio -Iplatform/bcm2712 \
     tests/drivers/hdmi_formats_test.cpp -o "$work/formats"
 "$work/formats"
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g \
+    -fsanitize=address,undefined -fno-sanitize-recover=all -I"$work" \
+    -Itests/drivers/hdmi_audio_engine_mock -Idrivers/display -Idrivers/audio -Iplatform/bcm2712 \
+    tests/drivers/hdmi_audio_engine_test.cpp -o "$work/engine"
+"$work/engine"
+"$work/engine" whisplay

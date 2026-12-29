@@ -10,7 +10,7 @@ OBJ=${1:?usage: run_bootdev_tests.sh <kext build dir> <bcm2712-rpi-5-b.dtb>}
 DTB=${2:?usage: run_bootdev_tests.sh <kext build dir> <bcm2712-rpi-5-b.dtb>}
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 /usr/bin/clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -w -I "$SRC/../kernel/runtime" -I "$SRC/../platform/bcm2712" \
-    -I "$SRC/../drivers/storage" -I "$SRC/../drivers/storage/nvme" -I "$SRC/../drivers/usb" \
+    -I "$SRC/../drivers/storage" -I "$SRC/../drivers/storage/nvme" -I "$SRC/../drivers/usb" -I "$SRC/../drivers/usb/device" \
     -I "$SRC/../drivers/audio" -I "$SRC/../drivers/wifi" -I "$SRC/../drivers/video" -I "$SRC/../drivers/ethernet" -I "$OBJ" \
     "$H/bootdev_host_test.cpp" "$SRC/../drivers/storage/boot_device.cpp" -o "$W/bdtest" || exit 1
 dtc -q -I dtb -O dts -o "$W/base.dts" "$DTB" || exit 1
@@ -32,6 +32,8 @@ fw usb-norec 4 "$FWARGS "
 fw sd-norec 1 "$FWARGS "
 fw usb-bad 4 "$FWARGS  root=PARTUUID=$ROOT-extra"
 fw usb-two 4 "$FWARGS  root=PARTUUID=$OTHER root=PARTUUID=$ROOT"
+fw wdt 6 "$FWARGS root=PARTUUID=$ROOT watchdog.open_timeout=120"
+fw wdt-two 6 "watchdog.open_timeout=120 $FWARGS watchdog.open_timeout=4294967295 watchdog.open_timeout=4294967296 watchdog.open_timeout=2m watchdog.open_timeout="
 fw usb-mbr 4 "$FWARGS  root=PARTUUID=6c586e13-02"
 cd "$W"
 T=./bdtest; fails=0
@@ -60,6 +62,11 @@ chk "RTC charging from dtparam=rtc_bbat_vchg" "$o" "rtc charge 3000000 uV"
 fdtput -t s charge.dtb /soc@107c000000/rpi_rtc compatible other
 o=$($T charge.dtb 2>&1)
 nchk "RTC charging needs the rpi_rtc node" "$o" "rtc charge"
+chk "no time limit for the start by default" "$($T usb-rec.dtb 2>&1)" "open timeout 0 s"
+o=$($T wdt.dtb 2>&1)
+chk "time limit from kernel_watchdog_timeout" "$o" "open timeout 120 s"
+chk "time limit next to the recorded partition" "$o" "recorded=1"
+chk "last valid time limit wins" "$($T wdt-two.dtb 2>&1)" "open timeout 4294967295 s"
 o=$($T usb-norec.dtb sd:1:- 2>&1)
 chk "no record: legacy rd= kept" "$o" "no startup partition recorded, using rd="
 nchk "no record: no root-matching" "$o" "root-matching ="

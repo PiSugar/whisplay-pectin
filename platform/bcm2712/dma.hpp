@@ -26,7 +26,8 @@ struct UncachedDmaRegion {
         *this = {};
     }
 
-    bool alloc(size_t bytes, size_t alignment = 4096) noexcept {
+    // A device that can't address all memory passes the highest address it can use.
+    bool alloc(size_t bytes, size_t alignment = 4096, uint64_t reach = 0) noexcept {
         release();
         constexpr size_t limit = 36 * 1024 * 1024;
         if (!bytes || bytes > limit) return false;
@@ -34,8 +35,10 @@ struct UncachedDmaRegion {
         const size_t capacity = (bytes + mask) & ~mask;
         constexpr IOOptionBits contiguous = 0x10;      // kIOMemoryPhysicallyContiguous
         constexpr IOOptionBits write_combine = 0x400;  // kIOMapWriteCombineCache
-        auto *storage = kpi_IOBufferMemoryDescriptor_withOptions(
-            contiguous | write_combine | kIODirectionInOut, capacity, alignment);
+        constexpr IOOptionBits options = contiguous | write_combine | kIODirectionInOut;
+        auto *storage = reach
+            ? kpi_IOBufferMemoryDescriptor_inTaskWithPhysicalMask(kpi_kernel_task, options, capacity, reach)
+            : kpi_IOBufferMemoryDescriptor_withOptions(options, capacity, alignment);
         if (!storage) return false;
 
         auto *memory = reinterpret_cast<IOMemoryDescriptor *>(storage);
@@ -46,7 +49,7 @@ struct UncachedDmaRegion {
 
         IOByteCount span = 0;
         const auto address = kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(memory, 0, &span, 0);
-        if (address && span >= capacity) {
+        if (address && span >= capacity && (!reach || address + capacity - 1 <= reach)) {
             if (auto *mapped = kpi_IOBufferMemoryDescriptor_getBytesNoCopy(storage)) {
                 mem_zero(mapped, capacity);
                 *this = {storage, address, reinterpret_cast<uintptr_t>(mapped), capacity};

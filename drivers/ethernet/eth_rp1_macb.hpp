@@ -14,6 +14,7 @@ void shutdown() noexcept;
 bool register_timesync_stub() noexcept;
 void update_timesync_mac(const uint8_t mac[6]) noexcept;
 void update_timesync_link(bool up, uint32_t speed_mbps) noexcept;
+void update_timesync_mtu(uint32_t mtu) noexcept;
 bool get_mac_address(uint8_t out_mac[6]) noexcept;
 void *get_ifnet() noexcept;
 

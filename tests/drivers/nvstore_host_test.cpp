@@ -373,6 +373,12 @@ int main(int argc, char **argv) {
         int a = 0, b = 0;
         if (sscanf(argv[i], "save:%d:%x", &a, &b) == 2) do_save(a, b);
         else if (!strncmp(argv[i], "read:", 5)) do_read(argv[i] + 5);
+        else if (sscanf(argv[i], "note:%x", &a) == 1) printf("NOTE write %d\n", nvstore::write_note(&a, sizeof a));
+        else if (!strcmp(argv[i], "note")) {
+            uint32_t value = 0;
+            const bool ok = nvstore::read_note(&value, sizeof value);
+            printf("NOTE read %d %x\n", ok, value);
+        }
     }
     return 0;
 }

@@ -51,6 +51,17 @@ class BindingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected 2"):
             abi.check_tables(image(BASE + 16, 0), symbols, spec)
 
+    def test_trap_is_no_function(self):
+        bti, brk, ret = 0xd503245f, 0xd4200020, 0xd65f03c0
+        for words, trap in (((bti, brk), True), ((brk, ret), True), ((bti, ret), False), ((ret, brk), False)):
+            raw = image(words[0] | words[1] << 32)
+            spans = abi.segments_of(raw)
+            if trap:
+                with self.assertRaisesRegex(ValueError, "D1Ev"):
+                    abi.check_code(raw, spans, "D1Ev", BASE + 16)
+            else:
+                abi.check_code(raw, spans, "D1Ev", BASE + 16)
+
     def test_invalid_contract(self):
         for name, index in (("bad", -1), ("bad", 1), ("kSlotDtorD0", 0)):
             with self.assertRaises(ValueError):
@@ -71,7 +82,9 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(values["kSlotUpdateReport"], 138)
         self.assertEqual(values["kSlotMdGetLength"], 62)
         self.assertEqual(values["kSlotMdGetPhysicalSegment"], 43)
-        self.assertEqual(len(values), 152)
+        self.assertEqual(values["kSlotAudioConvertInput"], 353)
+        self.assertEqual(values["kSlotAudioConvertInputVBR"], 281)
+        self.assertEqual(len(values), 176)
         stubs = abi.link_addresses(None)
         self.assertEqual(len(set(stubs.values())), len(stubs))
         for name, (_, real) in abi.PROFILE["private"].items():

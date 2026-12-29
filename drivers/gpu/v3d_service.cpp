@@ -10,8 +10,7 @@
  *   5: SUBMIT_CL  -> structIn (ClJobReq)  -> scalarOut[0]=elapsedUs
  *   6: SUBMIT_CSD -> structIn (CsdJobReq) -> scalarOut[0]=elapsedUs
  *   7: CACHE_SYNC -> scalarIn[0]=handle
- *  32..36: HEVC decoder, see hevc_uapi.h
- *  37: watchdog for tests, see hevc_guard.hpp
+ *  32..36, 38: HEVC decoder, see hevc_uapi.h
  *  16: SCANOUT_ACQUIRE -> scalarIn[0]=timeout_us -> scalarOut[0]=back index, [1]=back gpuVa,
  *                         [2]=size, [3]=front index  (kIOReturnUnsupported: single buffer only)
  *  17: SCANOUT_FLIP    -> scalarIn[0]=index -> scalarOut[0]=HVS frame counter when armed
@@ -24,7 +23,6 @@
 #include "submission.hpp"
 #include "service_class.hpp"
 #include "vc_mailbox.hpp"
-#include "hevc_guard.hpp"
 #include "hevc_service.hpp"
 #include "vma2_kpi.hpp"
 #include "uart_log.hpp"
@@ -184,7 +182,6 @@ inline uintptr_t uc_owner(const void *self) noexcept {
 void uc_release_bos(void *self, const char *why) noexcept {
     /* First, because the decoder may still write to this client's buffers. */
     pectin::hevc::service::close_owner(uc_owner(self));
-    pectin::hevc::guard::disarm(uc_owner(self));     /* last: a close that hangs must restart */
     display::release_dual_presentation(uc_owner(self));
     display::scanout_release(uc_owner(self));
     const uint32_t n = v3d::release_owner(uc_owner(self));
@@ -248,11 +245,8 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                            IOExternalMethodDispatch *, OSObject *, void *) noexcept {
     if (!args) return kIOReturnBadArgument;
     switch (selector) {
-        case 32u: case 33u: case 34u: case 35u: case 36u:
-            return pectin::hevc::service::call(uc_owner(self), selector, *args);
-        case 37u:
-            return pectin::hevc::guard::call(uc_owner(self),
-                client_task(self), *args);
+        case 32u: case 33u: case 34u: case 35u: case 36u: case 38u:
+            return pectin::hevc::service::call(uc_owner(self), client_task(self), selector, *args);
         case PECTIN_GPU_INFO: {  /* GET_INFO */
             if (!args->structureOutput || args->structureOutputSize < sizeof(v3d::DeviceInfo)) {
                 return kIOReturnBadArgument;
@@ -464,7 +458,8 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                      *                 (7, surface, 0) -> the display that its next picture can be drawn to, 2: none.
                      *                 (8, 0, change, change) -> display, surface, change: sleeps until the picture on a
                      *                 display has another tint than macOS wants. The inputs are changes given up for
-                     *                 each display. Needs a connection of its own: display::tint_wait().
+                     *                 each display. Display 2: a film with that surface could not be shown.
+                     *                 Needs a connection of its own: display::tint_wait().
                      *                 (9, ...): like 0, for that picture. Shown without a swap.
                      *                 (10, 0, 0, 0, display) -> tint, nits of white, matrix, tone.
                      *                 (11, surface, conversion, pitch, tint, display): shows that picture again from its new

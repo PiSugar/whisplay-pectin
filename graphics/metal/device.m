@@ -116,6 +116,7 @@ extern uint32_t IOSurfaceGetPixelFormat(void *buffer);
 #include "renderer/compute.h"
 #include "renderer/texture.h"
 #include "renderer/display.h"
+#include "renderer/films.h"
 #include "texture_choice.h"
 #include "desktop.h"
 #include "../../kernel/runtime/addon_slot.h"
@@ -442,6 +443,7 @@ static int rv_app_unsupported_msg(id inv, const char *kind, char *m, size_t mlen
 - (BOOL)normalizedCoordinates;
 - (NSUInteger)minFilter;
 - (NSUInteger)magFilter;
+- (BOOL)isDrawable;
 @end
 /* compute pipelines from AIR: Apple's MTLFunction / NSData / NSError / sampler descriptor */
 @interface NSObject (PectinMTLComputeHints)
@@ -577,11 +579,13 @@ _Static_assert(sizeof(PectinVertex) == offsetof(PectinMeshVertex, u), "Compact v
      * _rvYccRaw: GBGR422/BGRG422 sample the raw components (R = Cr, G = Y', B = Cb);
      * else RGB through the kr/kb matrix in video or full range (the YCBCR8 formats). */
     uint8_t _rvYccOrder, _rvYccRaw, _rvYccFull;
+    PectinFilm _rvFilm;   /* WindowServer: over a film's IOSurface, on the root */
     float _rvYccKr, _rvYccKb;
     NSUInteger _rvCw, _rvCh;
     /* Pack descriptor or view swizzles in RGBA byte order, with zero for identity.
      * Only shader reads and samples use the swizzle. */
     uint32_t _rvSwizzle;
+    BOOL _rvDrawable;   /* on the root: made for a CAMetalLayer */
     /* Mip levels store array slices consecutively. Cube textures use six slices per cube.
      * 3D depth halves at each level. Four-sample textures store each pixel as a 2×2 block
      * with sample offset (s & 1, s >> 1). */
@@ -655,11 +659,12 @@ static uint32_t rv_desc_swizzle(id desc) {
     const RvSwizzleChannels c = ((RvSwizzleChannels (*)(id, SEL))objc_msgSend)(desc, @selector(swizzle));
     return (uint32_t)c.red | (uint32_t)c.green << 8 | (uint32_t)c.blue << 16 | (uint32_t)c.alpha << 24;
 }
-/* Apply the validated descriptor swizzle. */
+/* Apply the validated descriptor swizzle and keep QuartzCore's mark for textures of a CAMetalLayer. */
 static id rv_tex_swizzled(id tex, id desc) {
     if (!tex) return tex;
     const uint32_t sw = rv_swz_norm(rv_desc_swizzle(desc));
     ((PectinV3DTexture *)tex)->_rvSwizzle = sw == 0xffffffffu ? 0 : sw;
+    ((PectinV3DTexture *)tex)->_rvDrawable = [desc respondsToSelector:@selector(isDrawable)] && [desc isDrawable];
     return tex;
 }
 
@@ -1278,6 +1283,91 @@ static PectinDisplay gSecondDisplay = {.index = 1};   /* only drawn to directly,
 /* A display shows HDR: WindowServer composites for it in BT.2020 half-float, with values above white */
 static inline bool rv_hdr_desktop(void) { return gDisplay.mode.white || gSecondDisplay.mode.white; }
 
+/* CoreMedia's color space for a BT.709 film is not the one that QuartzCore knows as BT.709, so
+ * without ICC support a display takes no film on a layer of its own. QuartzCore's own setting skips that check. */
+static void rv_films_on_their_own_layer(bool on) {
+    const char *(*option)(unsigned) = (const char *(*)(unsigned))dlsym((void *)-2, "CAGetDebugOptionEnvVariableName");
+    void (*setOption)(unsigned, unsigned) = (void (*)(unsigned, unsigned))dlsym((void *)-2, "CASetDebugOption");
+    const unsigned any = 115;
+    const char *name = option && setOption ? option(any) : NULL;
+    if (!name || strcmp(name, "CA_DETACH_ANY_PRIMARIES")) {
+        static int logged;
+        if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED)) pectin_public_log("QuartzCore has no setting for films on their own layer");
+        return;
+    }
+    setOption(any, on);
+    pectin_public_log(on ? "Films may have a layer of their own" : "Films stay on the GPU");
+}
+
+/* films.h. Only while rv_tint_main() hears of films that the display refuses. */
+static struct {
+    rv_sd_lock_t lock;
+    bool follows, on;
+    PectinFilms films;
+} gFilms;
+
+static bool rv_film_tag(void *surface, NSString *key, const char *a, const char *b, bool missing) {
+    id value = (id)IOSurfaceCopyValue(surface, (void *)key);
+    const char *name = value && [value isKindOfClass:[NSString class]] ? [(NSString *)value UTF8String] : NULL;
+    const bool ok = value ? name && (!strcmp(name, a) || (b && !strcmp(name, b))) : missing;
+    if (value) CFRelease((void *)value);
+    return ok;
+}
+/* `colors` as in the driver's film::Colors. */
+static PectinFilm rv_film(void *surface) {
+    const uint32_t code = IOSurfaceGetPixelFormat(surface);
+    if (!pectin_film_code(code)) return (PectinFilm){0};
+    return (PectinFilm){code, (uint32_t)IOSurfaceGetWidth(surface), (uint32_t)IOSurfaceGetHeight(surface),
+        rv_film_tag(surface, @"IOSurfaceYCbCrMatrix", "ITU_R_709_2", "ITU_R_601_4", true) &&
+        rv_film_tag(surface, @"IOSurfaceColorPrimaries", "ITU_R_709_2", NULL, true) &&
+        !rv_film_tag(surface, @"IOSurfaceTransferFunction", "SMPTE_ST_2084_PQ", "ITU_R_2100_HLG", false)};
+}
+typedef void *PectinDispatchQueue;
+extern PectinDispatchQueue dispatch_get_global_queue(long identifier, unsigned long flags);
+extern void dispatch_async_f(PectinDispatchQueue queue, void *context, void (*work)(void *));
+/* QuartzCore waits for WindowServer's lock when the setting changes, and WindowServer can hold it while it draws.
+ * So never from a thread that draws, nor with gFilms.lock, which such a thread takes. */
+static void rv_films_set(void *unused) {
+    (void)unused;
+    static rv_sd_lock_t one;
+    static bool set;
+    os_unfair_lock_lock(&one);
+    os_unfair_lock_lock(&gFilms.lock);
+    const bool on = gFilms.on;
+    os_unfair_lock_unlock(&gFilms.lock);
+    if (on != set) rv_films_on_their_own_layer(set = on);
+    os_unfair_lock_unlock(&one);
+}
+static void rv_films_apply_locked(void) {
+    const bool on = gFilms.follows && gFilms.films.on;
+    if (on == gFilms.on) return;
+    gFilms.on = on;
+    dispatch_async_f(dispatch_get_global_queue(0, 0), NULL, rv_films_set);
+}
+static void rv_films_follow(bool follows) {
+    os_unfair_lock_lock(&gFilms.lock);
+    gFilms.follows = follows;
+    rv_films_apply_locked();
+    os_unfair_lock_unlock(&gFilms.lock);
+}
+/* WindowServer binds a texture to draw with it. */
+static void rv_film_bound(id object) {
+    PectinV3DTexture *t = gIsWindowServer ? rv_tex_root(pectin_as_texture(object)) : nil;
+    if (!t || !t->_rvFilm.code) return;
+    os_unfair_lock_lock(&gFilms.lock);
+    (void)pectin_film_drawn(&gFilms.films, t->_rvFilm, rv_hdr_desktop(), rv_uptime_ns());
+    rv_films_apply_locked();
+    os_unfair_lock_unlock(&gFilms.lock);
+}
+static void rv_film_refused(uint32_t sid) {
+    void *surface = IOSurfaceLookup(sid);
+    const PectinFilm film = surface ? rv_film(surface) : (PectinFilm){0};
+    if (surface) CFRelease(surface);
+    os_unfair_lock_lock(&gFilms.lock);
+    pectin_film_refused(&gFilms.films, film, rv_uptime_ns());
+    rv_films_apply_locked();
+    os_unfair_lock_unlock(&gFilms.lock);
+}
 
 /* Present diagnostics -> /private/tmp/pectin_present.log (WindowServer only, capped). */
 static int gPresentLogFd = -1;
@@ -1573,10 +1663,37 @@ static NSUInteger rv_kind_mtl(uint8_t k) {
     static const NSUInteger m[8] = { 2u, 0u, 1u, 3u, 7u, 5u, 4u, 6u };   /* MTLTextureType */
     return k < 8 ? m[k] : 2u;
 }
-/* A Stencil8 texture the driver allocated holds UIF S8 images (mfrp_s8_pitch), not rows. */
+/* A Stencil8 texture the driver allocated holds UIF S8 images (mfrp_s8_pitch), not rows. So does the
+ * stencil of a Depth32Float_Stencil8 texture (rv_tex_zs_part). */
 static BOOL rv_tex_s8_uif(PectinV3DTexture *t) {
     PectinV3DTexture *root = rv_tex_root(t);
-    return root && root->_pixelFormat == 253 && !root->_parentBuf && !root->_iosurface;
+    return root && (root->_pixelFormat == 253 || (root->_pixelFormat == 260 && t->_pixelFormat == 253)) &&
+           !root->_parentBuf && !root->_iosurface;
+}
+/* Depth32Float_Stencil8, or its X32_Stencil8 view: each image is depth in rows, then UIF S8 (mfrp_zs_pitch) */
+static BOOL rv_tex_zs(PectinV3DTexture *t) {
+    PectinV3DTexture *root = rv_tex_root(t);
+    return root && root->_pixelFormat == 260 && (t->_pixelFormat == 260 || t->_pixelFormat == 261) &&
+           !root->_parentBuf && !root->_iosurface;
+}
+/* The depth or the stencil of one image of such a texture, as a Depth32Float or Stencil8 texture for copies */
+static PectinV3DTexture *rv_tex_zs_part(PectinV3DTexture *t, BOOL stencil, NSUInteger level, NSUInteger slice) {
+    PectinV3DTexture *root = rv_tex_root(t);
+    uint8_t *p = NULL;
+    NSUInteger pitch = 0, w = 0, h = 0;
+    if (!pectin_tex_level(t, level, &p, &pitch, &w, &h)) return nil;
+    const NSUInteger bytes = pitch * h * (t->_rvKind == RV_TEX_2D_MS ? 2 : 1);
+    PectinV3DTexture *v = [[PectinV3DTexture alloc] init];
+    v->_viewOf = [root retain];
+    v->_device = root->_device; v->_conn = root->_conn;
+    v->_boHandle = root->_boHandle; v->_gpuVa = root->_gpuVa;
+    v->_width = w; v->_height = h; v->_pitch = pitch / 2; v->_bytesLen = bytes / 2;
+    v->_contents = p + slice * bytes + (stencil ? bytes / 2 : 0);
+    v->_rvViewBaseOff = (NSUInteger)((uint8_t *)v->_contents - (uint8_t *)root->_contents);
+    v->_pixelFormat = stencil ? 253 : 252;
+    v->_rvKind = t->_rvKind == RV_TEX_2D_MS ? RV_TEX_2D_MS : RV_TEX_2D;
+    v->_rvLevels = v->_rvImgs = v->_rvDepth = 1;
+    return v;
 }
 /* What a shader reads of a depth and stencil texture: the depth, or the stencil through a view as X32_Stencil8 (261) */
 static void rv_bind_zs_plane(struct mfcs_texture *mt, PectinV3DTexture *t) {
@@ -3846,9 +3963,6 @@ static void pectin_rv_log_pso(PectinV3DRenderPipelineState *pso) {
  * not be re-entered while it is encoding). Running the handler inline in the middle of
  * QuartzCore's draw setup corrupted its vertex-buffer state for the rest of the frame
  * (offline harness: MVP region overwritten, every later draw garbage). */
-typedef void *PectinDispatchQueue;
-extern PectinDispatchQueue dispatch_get_global_queue(long identifier, unsigned long flags);
-extern void dispatch_async_f(PectinDispatchQueue queue, void *context, void (*work)(void *));
 /* Freestanding equivalents of the SDK dispatch group and semaphore ABI. */
 extern void *dispatch_semaphore_create(intptr_t);
 extern long dispatch_semaphore_signal(void *);
@@ -4448,6 +4562,8 @@ PECTIN_RESOLVE_FALLBACK
 - (NSUInteger)cpuCacheMode { return 0; }
 - (NSUInteger)usage { return 0x1F; }
 - (BOOL)isFramebufferOnly { return NO; }
+/* Core Image asks this and draws upside down into a CAMetalLayer that says no, as in Photo Booth. */
+- (BOOL)isDrawable { return rv_tex_root(self)->_rvDrawable; }
 - (BOOL)isAliasable { return NO; }
 - (void)makeAliasable { }
 - (BOOL)isShareable { return _iosurface != NULL; }
@@ -4658,6 +4774,12 @@ static void transfer_texture(PectinV3DTexture *t, MTLRegion region, NSUInteger l
     if (level >= RV_MAX_LEVELS || (level && level >= t->_rvLevels) ||
         (volume ? slice != 0 : (region.origin.z || region.size.depth > 1))) {
         rv_tex_io_refused(t, operation, region, level, slice);
+        return;
+    }
+    if (rv_tex_zs(t) && slice < rv_tex_imgs(t, level)) {   /* as Apple: the depth, or a stencil view's stencil */
+        PectinV3DTexture *part = rv_tex_zs_part(t, t->_pixelFormat == 261, level, slice);
+        transfer_texture(part, region, 0, 0, stride, input, output);
+        [part release];
         return;
     }
 
@@ -5717,8 +5839,11 @@ PECTIN_APP_FALLBACK("blit command encoder")
         snprintf(why, sizeof(why), "the %s is not a V3D texture", pectin_is_cls(src, "PectinV3DTexture") ? "destination" : "source");
     } else if (!sz.width || !sz.height || !sz.depth) {
         return;   /* an empty region: nothing to copy */
-    } else if (!pectin_same_block(src->_pixelFormat, dst->_pixelFormat) ||
-               pectin_bpp(src->_pixelFormat) != pectin_bpp(dst->_pixelFormat)) {
+    } else if (rv_tex_zs(src) != rv_tex_zs(dst)) {
+        snprintf(why, sizeof(why), "pixel formats %lu and %lu: a texture with depth and stencil is only copied to another one",
+                 (unsigned long)src->_pixelFormat, (unsigned long)dst->_pixelFormat);
+    } else if (!rv_tex_zs(src) && (!pectin_same_block(src->_pixelFormat, dst->_pixelFormat) ||
+                                   pectin_bpp(src->_pixelFormat) != pectin_bpp(dst->_pixelFormat))) {
         snprintf(why, sizeof(why), "pixel formats %lu and %lu have pixels of another size", (unsigned long)src->_pixelFormat,
                  (unsigned long)dst->_pixelFormat);
     } else if ((src->_rvKind == RV_TEX_2D_MS) != (dst->_rvKind == RV_TEX_2D_MS)) {
@@ -5727,6 +5852,14 @@ PECTIN_APP_FALLBACK("blit command encoder")
     } else if (rv_tex_region_why(src, ss, sl, so, sz, "source", why, sizeof(why)) ||
                rv_tex_region_why(dst, ds, dl, do_, sz, "destination", why, sizeof(why))) {
         /* why says */
+    } else if (rv_tex_zs(src)) {   /* as Apple: only the stencil if one side is a stencil view */
+        for (int stencil = src->_pixelFormat == 261 || dst->_pixelFormat == 261; stencil < 2 && !_cb->_rvErr[0]; ++stencil) {
+            PectinV3DTexture *from = rv_tex_zs_part(src, stencil, sl, ss), *to = rv_tex_zs_part(dst, stencil, dl, ds);
+            [self copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:so sourceSize:sz
+                        toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:do_];
+            [from release];
+            [to release];
+        }
     } else if (src->_rvKind == RV_TEX_2D_MS) {
         /* 4x to 4x: a pixel's samples are a 2x2 block of the stored rows (_rvKind), so the
          * region's samples are the rows of the region scaled by 2 */
@@ -5835,6 +5968,15 @@ PECTIN_APP_FALLBACK("blit command encoder")
             sourceSize:(MTLSize)sz toTexture:(PectinV3DTexture *)dst
       destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
      destinationOrigin:(MTLOrigin)do_ {
+    [self copyFromBuffer:src sourceOffset:srcOff sourceBytesPerRow:sbpr sourceBytesPerImage:sbpi
+              sourceSize:sz toTexture:dst destinationSlice:ds destinationLevel:dl destinationOrigin:do_ options:0];
+}
+/* MTLBlitOption picks the depth (1) or the stencil (2) of a texture with both. As Apple: the depth without it. */
+- (void)copyFromBuffer:(PectinV3DBuffer *)src sourceOffset:(NSUInteger)srcOff
+     sourceBytesPerRow:(NSUInteger)sbpr sourceBytesPerImage:(NSUInteger)sbpi
+            sourceSize:(MTLSize)sz toTexture:(PectinV3DTexture *)dst
+      destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
+     destinationOrigin:(MTLOrigin)do_ options:(NSUInteger)opts {
     if (!_cb) return;
     char why[300];
     why[0] = 0;
@@ -5845,7 +5987,14 @@ PECTIN_APP_FALLBACK("blit command encoder")
         return;
     } else if (dst->_rvKind == RV_TEX_2D_MS) {
         snprintf(why, sizeof(why), "a copy from a buffer to a 4x texture (Metal has none)");
-    } else if (!rv_tex_region_why(dst, ds, dl, do_, sz, "destination", why, sizeof(why))) {
+    } else if (rv_tex_region_why(dst, ds, dl, do_, sz, "destination", why, sizeof(why))) {
+        /* why says */
+    } else if (rv_tex_zs(dst)) {
+        PectinV3DTexture *part = rv_tex_zs_part(dst, dst->_pixelFormat == 261 || (opts & 2u), dl, ds);
+        [self copyFromBuffer:src sourceOffset:srcOff sourceBytesPerRow:sbpr sourceBytesPerImage:sbpi sourceSize:sz
+                   toTexture:part destinationSlice:0 destinationLevel:0 destinationOrigin:do_ options:0];
+        [part release];
+    } else {
         const PectinBlock block = pectin_block(dst->_pixelFormat);
         const NSUInteger rowBytes = pectin_blocks(sz.width, block.width) * pectin_bpp(dst->_pixelFormat);
         const NSUInteger rows = pectin_blocks(sz.height, block.height);
@@ -5883,19 +6032,17 @@ PECTIN_APP_FALLBACK("blit command encoder")
     }
     if (why[0]) rv_blit_fail(_cb, "copyFromBuffer:...toTexture:", why);
 }
-- (void)copyFromBuffer:(PectinV3DBuffer *)src sourceOffset:(NSUInteger)srcOff
-     sourceBytesPerRow:(NSUInteger)sbpr sourceBytesPerImage:(NSUInteger)sbpi
-            sourceSize:(MTLSize)sz toTexture:(PectinV3DTexture *)dst
-      destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
-     destinationOrigin:(MTLOrigin)do_ options:(NSUInteger)opts {
-    (void)opts;
-    [self copyFromBuffer:src sourceOffset:srcOff sourceBytesPerRow:sbpr sourceBytesPerImage:sbpi
-              sourceSize:sz toTexture:dst destinationSlice:ds destinationLevel:dl destinationOrigin:do_];
-}
 - (void)copyFromTexture:(PectinV3DTexture *)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
            sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
                toBuffer:(PectinV3DBuffer *)dst destinationOffset:(NSUInteger)dstOff
  destinationBytesPerRow:(NSUInteger)dbpr destinationBytesPerImage:(NSUInteger)dbpi {
+    [self copyFromTexture:src sourceSlice:ss sourceLevel:sl sourceOrigin:so sourceSize:sz toBuffer:dst
+        destinationOffset:dstOff destinationBytesPerRow:dbpr destinationBytesPerImage:dbpi options:0];
+}
+- (void)copyFromTexture:(PectinV3DTexture *)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
+           sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
+               toBuffer:(PectinV3DBuffer *)dst destinationOffset:(NSUInteger)dstOff
+ destinationBytesPerRow:(NSUInteger)dbpr destinationBytesPerImage:(NSUInteger)dbpi options:(NSUInteger)opts {
     if (!_cb) return;
     char why[300];
     why[0] = 0;
@@ -5906,7 +6053,14 @@ PECTIN_APP_FALLBACK("blit command encoder")
         return;
     } else if (src->_rvKind == RV_TEX_2D_MS) {
         snprintf(why, sizeof(why), "a copy from a 4x texture to a buffer (Metal has none)");
-    } else if (!rv_tex_region_why(src, ss, sl, so, sz, "source", why, sizeof(why))) {
+    } else if (rv_tex_region_why(src, ss, sl, so, sz, "source", why, sizeof(why))) {
+        /* why says */
+    } else if (rv_tex_zs(src)) {
+        PectinV3DTexture *part = rv_tex_zs_part(src, src->_pixelFormat == 261 || (opts & 2u), sl, ss);
+        [self copyFromTexture:part sourceSlice:0 sourceLevel:0 sourceOrigin:so sourceSize:sz toBuffer:dst
+            destinationOffset:dstOff destinationBytesPerRow:dbpr destinationBytesPerImage:dbpi options:0];
+        [part release];
+    } else {
         const PectinBlock block = pectin_block(src->_pixelFormat);
         const NSUInteger rowBytes = pectin_blocks(sz.width, block.width) * pectin_bpp(src->_pixelFormat);
         const NSUInteger rows = pectin_blocks(sz.height, block.height);
@@ -5938,14 +6092,6 @@ PECTIN_APP_FALLBACK("blit command encoder")
         }
     }
     if (why[0]) rv_blit_fail(_cb, "copyFromTexture:...toBuffer:", why);
-}
-- (void)copyFromTexture:(PectinV3DTexture *)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl
-           sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
-               toBuffer:(PectinV3DBuffer *)dst destinationOffset:(NSUInteger)dstOff
- destinationBytesPerRow:(NSUInteger)dbpr destinationBytesPerImage:(NSUInteger)dbpi options:(NSUInteger)opts {
-    (void)opts;
-    [self copyFromTexture:src sourceSlice:ss sourceLevel:sl sourceOrigin:so sourceSize:sz
-                 toBuffer:dst destinationOffset:dstOff destinationBytesPerRow:dbpr destinationBytesPerImage:dbpi];
 }
 /* Copy all images of each level, including every depth plane for 3D textures.
  * Match levels by dimensions when the source and destination sizes differ. */
@@ -6181,6 +6327,7 @@ PECTIN_APP_FALLBACK("compute command encoder")
     }
 }
 - (void)setTexture:(PectinV3DTexture *)tex atIndex:(NSUInteger)idx {
+    rv_film_bound(tex);
     if (idx < 16) pectin_assign_retained((id *)&_boundTexs[idx], tex, "PectinV3DTexture");
 }
 - (void)setTextures:(const id *)t withRange:(NSRange)r {
@@ -8446,9 +8593,11 @@ RV_TILE_SETTERS
     }
 }
 - (void)setFragmentTexture:(id)texture atIndex:(NSUInteger)slot {
+    rv_film_bound(texture);
     pectin_set_textures(&_textures, PECTIN_BIND_FRAGMENT, slot, 1, &texture);
 }
 - (void)setFragmentTextures:(const id *)textures withRange:(NSRange)range {
+    for (NSUInteger i = 0; textures && i < range.length; ++i) rv_film_bound(textures[i]);
     pectin_set_textures(&_textures, PECTIN_BIND_FRAGMENT, range.location, range.length, textures);
 }
 - (void)setVertexTexture:(id)texture atIndex:(NSUInteger)slot {
@@ -11678,7 +11827,9 @@ static enum rv_again rv_tint_draw(void *device, unsigned which, uint32_t sid) {
     return result;
 }
 static void *rv_tint_main(void *device) {
-    const kern_return_t kr = pectin_follow_tints(gDev.waitConn, rv_tint_draw, device);
+    rv_films_follow(true);
+    const kern_return_t kr = pectin_follow_tints(gDev.waitConn, rv_tint_draw, device, rv_film_refused);
+    rv_films_follow(false);
     PECTIN_PRESENT_LOG("a still desktop keeps its colors from now on: 0x%x", (unsigned)kr);
     (void)kr;
     IOServiceClose(gDev.waitConn);
@@ -13315,6 +13466,7 @@ static BOOL rv_x420_layout(uintptr_t root, uintptr_t base, size_t alloc, size_t 
     tex->_pixelFormat = desc ? [desc pixelFormat] : 80;
     NSUInteger bpp = pectin_bpp(tex->_pixelFormat);
     rv_ycc_describe(tex);
+    if (gIsWindowServer) tex->_rvFilm = rv_film(iosurface);
     tex->_width = sw; tex->_height = sh; tex->_pitch = sp ? sp : sw * bpp;
     tex->_bytesLen = (pCnt > 1) ? (tex->_pitch * sh) : (slen ? slen : tex->_pitch * sh);
     {

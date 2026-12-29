@@ -6,7 +6,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 
-# Paths on BOOT. The firmware applies the overlay to the other trees on boards with a D0 chip.
+# Paths on BOOT. The firmware applies bcm2712d0 to the other trees on boards with a D0 chip, and dwc2 when
+# config.txt turns on the USB-C port.
 DEVICE_TREES = (
     "bcm2712-rpi-5-b.dtb",
     "bcm2712d0-rpi-5-b.dtb",
@@ -14,6 +15,7 @@ DEVICE_TREES = (
     "bcm2712-rpi-cm5-cm5io.dtb",
     "bcm2712-rpi-cm5l-cm5io.dtb",
     "overlays/bcm2712d0.dtbo",
+    "overlays/dwc2.dtbo",
 )
 
 
@@ -94,6 +96,35 @@ class BootArguments:
             self.virtual + (self.tree - self.physical), self.tree_length,
             self.command, 0, self.actual,
         ).ljust(4096, b"\0")
+
+
+def keep_panic_log(pram_reg, record, copy, size):
+    """Stage 1: move a panic log out of /pram, which macOS clears when it starts. record is the
+    /chosen property that says where the copy lies. Its 16 bytes stay zero without a log."""
+    if pram_reg % 4 or record % 4 or copy % 64 or size % 64:
+        raise ValueError("Unaligned panic log")
+    return f"""
+    ldr     x9, ={pram_reg:#x}
+    ldp     w13, w10, [x9]
+    orr     x13, x13, x10, lsl #32
+    ldr     w11, [x13]
+    ldr     w12, =0x46554e4b          /* embedded_panic_header magic */
+    cmp     w11, w12
+    b.ne    panic_log_done
+    mov     x0, x13
+    ldr     x1, ={copy:#x}
+    ldr     x2, ={size:#x}
+    bl      copy64
+    str     wzr, [x13]
+    ldr     x9, ={record:#x}
+    ldr     w10, ={copy:#x}
+    str     w10, [x9]
+    ldr     w10, ={size:#x}
+    str     w10, [x9, #8]
+    adr     x0, msg_panic_log
+    bl      puts
+panic_log_done:
+"""
 
 
 class ImageLayout:

@@ -116,6 +116,28 @@ static void selection() {
     }
 }
 
+// What the firmware can say when asked to switch on the USB-C port.
+static void power() {
+    auto ask = [](bool call, uint32_t response, uint32_t tag, uint32_t state) {
+        unsigned calls = 0;
+        const bool on = power_on([&](uint32_t *p, unsigned n) {
+            const uint32_t wanted[] = {32, 0, 0x28001, 8, 8, 3, 1, 0};
+            assert(++calls == 1 && n == 8 && !memcmp(wanted, p, sizeof wanted));
+            p[1] = response;
+            p[4] = tag;
+            p[6] = state;
+            return call;
+        }, 3);
+        assert(calls == 1);
+        return on;
+    };
+    assert(ask(true, 0x80000000, 0x80000008, 1));
+    assert(ask(true, 0x80000000, 0x80000008, 0)); // "off", as a Pi 500+ answers
+    assert(!ask(true, 0x80000001, 8, 1));         // the firmware couldn't read the request
+    assert(!ask(true, 0, 8, 1));                  // it left the request untouched
+    assert(!ask(false, 0x80000000, 0x80000008, 1));
+}
+
 static void test_clock_policy() {
     using namespace clock_policy;
     Policy p{{600000000, 2800000000u}, {400000000, 950000000}, {}};
@@ -142,10 +164,28 @@ static void test_clock_policy() {
     assert(missing.v3d.from_mhz(UINT32_MAX) == UINT32_MAX);
 }
 
+static void test_heat() {
+    using namespace clock_policy;
+    constexpr uint32_t low_voltage = 1, capped = 2, throttled = 4, happened = 0xf0000;
+    // What thermalmonitord hands on: 1 is fair, 2 is fair too, 3 is serious.
+    static_assert(uint32_t(Heat::nominal) == 0 && uint32_t(Heat::fair) == 1 && uint32_t(Heat::serious) == 3);
+    assert(heat(false, 0, 79999) == Heat::nominal && heat(false, 0, 86000) == Heat::nominal);
+    // The firmware slows the CPU from 80 °C and the GPU too from 85 °C.
+    assert(heat(false, capped, 80000) == Heat::fair && heat(false, throttled, 84999) == Heat::fair);
+    assert(heat(false, throttled, 85000) == Heat::serious && heat(true, capped, 85000) == Heat::serious);
+    // Pectin's own limit stays on down to 72 °C.
+    assert(heat(true, 0, 72001) == Heat::fair && heat(true, 0, 86000) == Heat::fair);
+    // The firmware also slows both below 4.63 V, and remembers what happened.
+    assert(heat(false, low_voltage | capped | throttled, 79999) == Heat::nominal);
+    assert(heat(false, happened, 86000) == Heat::nominal && heat(false, low_voltage, 86000) == Heat::nominal);
+}
+
 int main() {
     test_clock_policy();
+    test_heat();
     queries();
     framebuffers();
     selection();
+    power();
     puts("PASS VideoCore property sizes, display selection, framebuffer negotiation, EDID and clocks");
 }
