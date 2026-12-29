@@ -123,6 +123,14 @@ int main() {
     Bridge h;
     auto ep = h.inspect();
     assert(ep.base == 0x1c00000000 && ep.classRevision == 0x02000002);
+    auto ports = rp1::boot_ports(ep.base);
+    assert(ports.uart == 0x1c00030000 && ports.usb == 0xc00200000);
+    Bridge other;
+    other.at(0x4080) = other.at(0x4084) = 0x1f;
+    ports = rp1::boot_ports(other.inspect().base);
+    assert(ports.uart == 0x1f00030000 && ports.usb == 0xf00200000);
+    for (auto bad : {0ull, 0x1c00001000ull, 0x2000000000ull})
+        assert(!rp1::boot_ports(bad).uart && !rp1::boot_ports(bad).usb);
     // Retain a different firmware bus, class and BAR offset. The RP1 probe
     // must not read any MAC registers or require an Ethernet class.
     h.at(0x18) = 0x30300;

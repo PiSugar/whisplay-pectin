@@ -53,6 +53,17 @@ struct Endpoint {
     uint16_t link;
 };
 
+// Stage 1 publishes arm-io offsets relative to its 64 GiB aperture.
+// The peripheral BAR spans 4 MiB and the two USB hosts occupy its upper half.
+struct BootPorts {
+    uint64_t uart, usb;
+};
+constexpr BootPorts boot_ports(uint64_t base) {
+    constexpr uint64_t origin = 1ull << 36;
+    if (base < origin || base >= 2 * origin || (base & 0x3fffff)) return {};
+    return {base + 0x30000, base - origin + 0x200000};
+}
+
 IOLock *configuration_lock() noexcept;
 Endpoint acquire() noexcept;
 

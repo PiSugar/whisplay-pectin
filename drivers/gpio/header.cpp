@@ -515,7 +515,7 @@ void start() noexcept {
     for (unsigned i=0;i<pinCount;++i) {
         if (pins.available(i)) continue;
         if (i<2 && !(c.uarts&bit(1))) continue;
-        if ((uartPins(0,false)&bit(i)) && uartlog::g_uart.physical==uartlog::headerPA) continue;
+        if ((uartPins(0,false)&bit(i)) && uartlog::g_uart.physical==base+uartlog::headerOffset) continue;
         c.reserve(bit(i));
     }
     c.resolve();

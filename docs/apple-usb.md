@@ -4,6 +4,23 @@ Apple’s `AppleUSBXHCIPCI` driver manages both RP1 USB controllers. Each contro
 
 ## USB startup
 
+The PCIe2 window can differ between boards. On one 8 GB Pi 5 the
+firmware reported UART0 at `0x1f00030000`. Pectin could initialize both
+DWC3 controllers through the live BAR, but the fixed USB bridge mapping
+at `0x1c00200000` led to a panic in `AppleUSBXHCIPCI::regRead32`.
+
+Stage 1 now uses the same [RP1 discovery](../platform/bcm2712/rp1_endpoint.hpp)
+as the drivers. It translates BAR1 through PCIe2 WIN0, then publishes the
+upper 2 MiB of that 4 MiB window relative to the Apple arm-io bus.
+This runs even with serial logging off. The header UART uses the same
+base plus 192 KiB. If discovery fails the USB range stays empty and
+the header UART is skipped. The dedicated debug UART is independent.
+
+On the affected board, macOS 26B131 booted with UART0 at
+`0x1f00030000` and the USB window at `0x1f00200000`. Both xHCI
+controllers enumerated a USB receiver. RAM capacity alone does not
+determine the bridge address.
+
 - If the USB drive and an internal NVMe drive share APFS identifiers, macOS can fail to mount Preboot. Use one of those drives at a time.
 - When booting from USB, the startup keystore persists in the drive's keystore partition. pectin reads and writes it through Apple's `IOBlockStorageDriver`, below the mounted volumes. A drive without that partition keeps the keystore in memory, and credentials stored there are lost on restart.
 
