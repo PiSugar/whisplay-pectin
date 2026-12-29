@@ -30,9 +30,23 @@ RTC alarms, watchdog settings or shutdown policy.
 
 Check `ioreg -r -c IOPMPowerSource -l` for voltage, capacity and external
 power. Compare with `pmset -g batt` to test whether macOS recognizes the
-source. With a charged battery and work saved, compare external power
-before and after disconnecting the charger for two sampling intervals.
+source and follows capacity increases. With a charged battery and work
+saved, compare external power before and after disconnecting the charger
+for two sampling intervals.
 Reconnect it and repeat while playing audio. Check for DMA errors.
+
+On arm64, [powerd](https://github.com/apple-oss-distributions/PowerManagement/blob/main/pmconfigd/BatteryTimeRemaining.m#L1587-L1592)
+uses `AppleRawExternalConnected` to suppress percentage increases while
+discharging. With only `ExternalConnected`, 26B131 displayed 51% while
+the MCU and IORegistry reported 76–83%. Both properties now reflect the
+same physical USB detection bit before each `updateStatus()` notification.
+The raw connection stays true when charging is disabled or the battery
+is full. The bootloader's adapter rating cannot track plug changes.
+
+After this change on a 16 GB Pi 5, both IORegistry and `pmset` followed
+the same sequence of 52%, 48%, 51%, 52% and 71% at five-second intervals.
+These rapid changes reflect voltage under load. They do not measure
+the amount of charge delivered in that time.
 
 ## USB-C adapter and battery
 

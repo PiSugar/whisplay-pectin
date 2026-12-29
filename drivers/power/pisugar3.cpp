@@ -34,6 +34,9 @@ bool online;
 void publish(IOService *source,const Sample &s) {
     kpi_IOPMPowerSource_setBatteryInstalled(source,true);
     kpi_IOPMPowerSource_setExternalConnected(source,s.external);
+    // On arm64, powerd suppresses capacity increases without the raw
+    // plug signal. Publish it before updateStatus notifies clients.
+    kpi_IORegistryEntry_setPropBool(source,"AppleRawExternalConnected",s.external);
     kpi_IOPMPowerSource_setIsCharging(source,s.charging());
     kpi_IOPMPowerSource_setVoltage(source,s.millivolts);
     // The controller exposes only a percentage, never a design capacity.

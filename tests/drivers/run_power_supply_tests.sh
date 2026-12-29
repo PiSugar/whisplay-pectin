@@ -5,8 +5,9 @@ cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 firmware=${2:-inputs/firmware/bcm2712-rpi-5-b.dtb}
+kernel_objects=${1:?missing kernel object directory}
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -Wno-c99-designator -Wno-missing-field-initializers -I"${1:?missing kernel object directory}" -Ikernel/runtime \
+    -Wno-c99-designator -Wno-missing-field-initializers -I"$kernel_objects" -Ikernel/runtime \
     -Iplatform/bcm2712 -Idrivers/power -Idrivers/storage -Idrivers/wifi \
     tests/drivers/power_supply_test.cpp drivers/power/power_supply.cpp -o "$work/test"
 
@@ -58,3 +59,10 @@ cp "$firmware" "$work/plain"
 set -- "$@" "$work/plain" none
 "$work/test" "$@"
 "$work/test" --battery "$@"
+
+# Link only the publication path, without starting the RP1 controller or timer.
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -Wno-c99-designator -Wno-missing-field-initializers -Wl,-dead_strip -I"$kernel_objects" -Ikernel/runtime \
+    -Iplatform/bcm2712 -Idrivers/power -Idrivers/gpio -Idrivers/wifi -Idrivers/i2c -Idrivers/spi -Idrivers/serial \
+    tests/drivers/pisugar3_publish_test.cpp -o "$work/publish"
+"$work/publish"
