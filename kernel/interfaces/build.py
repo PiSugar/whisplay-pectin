@@ -71,14 +71,14 @@ SOURCES = [
     "display_bcm2712.cpp",
     "hdmi_kms_bcm2712.cpp",
     "hdmi_audio_bcm2712.cpp",
-    "hdmi_audio_iokit.cpp",
+    "hdmi_audio_iokit.cpp", "whisplay_audio.cpp",
     "eth_rp1_macb.cpp",
     "registry.cpp",
     "rp1.cpp",
     "cam_rp1_csi.cpp",
     "cam_uvc_bridge.cpp",
     "fan_rp1.cpp",
-    "pwrbtn_bcm2712.cpp",
+    "pwrbtn_bcm2712.cpp", "pisugar3.cpp",
     "smc_pi5.cpp",
     "boot_device.cpp",
     "rp1_dsi.cpp", "gt911_service.cpp", "header.cpp",
@@ -357,8 +357,8 @@ def main() -> None:
     compact = {
         "rp1_dsi.cpp", "gt911_service.cpp", "header.cpp", "rp1.cpp", "registry.cpp", "rp1_msi.cpp", "pl011.cpp", "boot_device.cpp", "cam_rp1_csi.cpp", "cam_uvc_bridge.cpp",
         "vc_mailbox.cpp", "sysinfo_pi5.cpp", "bluetooth_cyw43455.cpp",
-        "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp",
-        "pwrbtn_bcm2712.cpp", "rtc_bcm2712.cpp", "fan_rp1.cpp", "smc_pi5.cpp", "nvram_controller.cpp",
+        "hdmi_audio_bcm2712.cpp", "hdmi_audio_iokit.cpp", "whisplay_audio.cpp",
+        "pwrbtn_bcm2712.cpp", "pisugar3.cpp", "rtc_bcm2712.cpp", "fan_rp1.cpp", "smc_pi5.cpp", "nvram_controller.cpp",
         "keystore_identity.cpp", "nvstore_ean.cpp",
     }
     size_opt_sources = {

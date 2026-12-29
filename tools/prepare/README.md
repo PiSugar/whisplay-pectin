@@ -20,7 +20,7 @@ On an Apple silicon Mac, install Xcode and [Homebrew](https://brew.sh/). Use a c
 
 Use an APFS checkout for sparse disk images and copy-on-write cloning. Allow roughly 100 GB of free space on the Mac for a new download, extraction and build. Internet access is needed for dependencies and Apple image keys even with a local IPSW. If preparation is interrupted, run the same command again. It checks cached downloads and runtime files and starts drive preparation from scratch.
 
-For [Whisplay Plus on Pi 5](../../docs/whisplay-plus.md), use `--whisplay-plus` with CAM/DISP0. Leave HDMI disconnected for experimental 640×480 landscape output. Have a USB keyboard and mouse available for login. Audio streams are still under development.
+For [Whisplay Plus on Pi 5](../../docs/whisplay-plus.md), use `--whisplay-plus` with CAM/DISP0. Leave HDMI disconnected for landscape output and experimental 48 kHz stereo playback on ES8389 boards. Have a USB keyboard and mouse available for login. Stereo microphone capture and simultaneous playback were verified on one Pi 5 running 26B131. See also [PiSugar 3 power reporting](../../docs/pisugar3.md).
 
 ## First startup
 

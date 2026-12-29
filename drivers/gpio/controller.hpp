@@ -37,5 +37,6 @@ struct Controller {
     uint32_t clientBytes;
 };
 extern Controller *board;
+bool codecRegister(uint8_t reg, uint8_t &value, bool write);
 void publishSerial();
 } // namespace pectin::header

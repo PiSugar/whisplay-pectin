@@ -1,5 +1,6 @@
 #include "rp1_dsi.hpp"
 #include "header.hpp"
+#include "pisugar3.hpp"
 #include "controller.hpp"
 #include "requests.hpp"
 #include "edges.hpp"
@@ -26,7 +27,7 @@ bool Interrupts::prepare(uint64_t base) {
 }
 
 bool Interrupts::route(unsigned vector, IOInterruptHandlerFn handler, void *argument) {
-    if ((vector > 5 && vector != kI2cVector && vector != kSpiVector && vector != kTouchVector) || !nub || (enabled & bit(vector))) return false;
+    if ((vector > 5 && vector != kI2cVector && vector != kSpiVector && vector != kTouchVector && vector != kAudioVector) || !nub || (enabled & bit(vector))) return false;
     auto *owner = reinterpret_cast<OSObject *>(nub);
     if (kpi_IOService_registerInterrupt(nub, vector, owner, handler, argument)) return false;
     if (kpi_IOService_enableInterrupt(nub, vector)) {
@@ -447,7 +448,7 @@ void publishTargets(Controller &b) {
         kpi_IORegistryEntry_setPropStr(svc,"IOClass",type);
         kpi_IORegistryEntry_setPropStr(svc,"compatible",d->compatible);
         kpi_IORegistryEntry_setPropU64(svc,d->spi ? "ChipSelect" : "I2CAddress",d->address,32);
-        if (b.whisplayDiagnostics && b.config.whisplayAudio && !d->spi && d->address==0x10) {
+        if (b.config.whisplayAudio && !d->spi && d->address==0x10) {
             kpi_IORegistryEntry_setPropBool(svc,"CodecIDRead",b.codecIdValid);
             if (b.codecIdValid) kpi_IORegistryEntry_setPropU64(svc,"CodecIDFDFE",b.codecId,16);
         }
@@ -485,6 +486,13 @@ void publishControllers(Controller &b) {
     }
 }
 } // namespace
+
+bool codecRegister(uint8_t reg, uint8_t &value, bool write) {
+    auto &b=*board;
+    platform::ScopedIoLock guard(b.lock);
+    const uint8_t cmd[]={reg,value};
+    return headerTransfer(b,0x10,cmd,write ? 2 : 1,&value,write ? 0 : 1)==i2c::Result::success;
+}
 
 void start() noexcept {
     const auto &plan=bootdev::ports();
@@ -536,6 +544,12 @@ void start() noexcept {
         kpi_PE_parse_boot_argn("serial",&serial,sizeof(serial)) && serial==3;
     identifyCodec(b);
     publishControllers(b);
+    if (b.i2c.node && (b.irq.enabled&bit(kI2cVector))) {
+        pisugar3::start([](uint8_t reg,uint8_t &value) {
+            platform::ScopedIoLock guard(board->lock);
+            return headerTransfer(*board,pisugar3::address,&reg,1,&value,1)==i2c::Result::success;
+        });
+    }
     if (b.gpio.node) startTouch(b,base);
     publishTargets(b);
     if (b.gpio.node && c.dsiTest) dsi::test(b,base);

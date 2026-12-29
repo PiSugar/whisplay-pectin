@@ -151,6 +151,8 @@
         "kSlotAudioEngineInitHardware": [322, "__ZN13IOAudioEngine12initHardwareEP9IOService"],
         "kSlotAudioStartEngine": [338, "__ZN13IOAudioEngine23performAudioEngineStartEv"],
         "kSlotAudioStopEngine": [339, "__ZN13IOAudioEngine22performAudioEngineStopEv"],
+        "kSlotAudioConvertInput": [353, "__ZN13IOAudioEngine19convertInputSamplesEPKvPvjjPK20_IOAudioStreamFormatP13IOAudioStream"],
+        "kSlotAudioConvertInputVBR": [281, "__ZN13IOAudioEngine22convertInputSamplesVBREPKvPvjRjPK20_IOAudioStreamFormatP13IOAudioStream"],
         "kSlotAudioClip": [351, "__ZN13IOAudioEngine17clipOutputSamplesEPKvPvjjPK20_IOAudioStreamFormatP13IOAudioStream"],
         "kSlotAudioFormat": [357, "__ZN13IOAudioEngine19performFormatChangeEP13IOAudioStreamPK20_IOAudioStreamFormatPK18_IOAudioSampleRate"],
         "kSlotAudioStartClient": [384, "__ZN13IOAudioEngine11startClientEP23IOAudioEngineUserClient"],

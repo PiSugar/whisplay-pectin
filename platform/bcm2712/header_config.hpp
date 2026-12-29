@@ -63,10 +63,12 @@ constexpr SerialGroup groups[] = {
 };
 
 inline constexpr unsigned kI2cVector = 9u;
+inline constexpr unsigned kAudioVector = 12u;
 inline constexpr unsigned kTouchVector = 11u;
 inline constexpr unsigned kSpiVector = 10u;
 
 constexpr unsigned source(unsigned vector) {
+    if (vector == kAudioVector) return 40;
     if (vector == kTouchVector) return 13;
     return vector == 0 ? 0 : vector == 1 ? 25 : vector == kI2cVector ? 8 : vector == kSpiVector ? 19 : 40 + vector;
 }
@@ -155,7 +157,7 @@ inline Config discover(firmware::Tree t, bool headerConsole,Target *targets=null
             c.reserve(whisplay::touchPins);
         }
     }
-    if (c.i2cHz && whisplay::audioWiring(t)) {
+    if (uartClock && c.interruptMap && c.i2cHz && whisplay::audioWiring(t,clk)) {
         c.whisplayAudio=true;
         c.reserve(whisplay::audioPins);
     }

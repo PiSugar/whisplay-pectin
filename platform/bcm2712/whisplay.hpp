@@ -74,9 +74,26 @@ inline bool touchWiring(firmware::Tree t, uint32_t gpio, uint32_t clock) {
         t.get(touch,"touchscreen-inverted-x").bytes && t.get(touch,"touchscreen-inverted-y").bytes;
 }
 
-inline bool audioWiring(firmware::Tree t) {
+inline bool audioWiring(firmware::Tree t, uint32_t clk) {
     using namespace firmware;
-    return t.enabled("/sound") && text(t.get("/sound","compatible"),"pisugar,whisplay-soundcard") &&
+    constexpr auto pins="/axi/pcie@1000120000/rp1/gpio@d0000/rp1_i2s0_18_21";
+    constexpr auto dma="/axi/pcie@1000120000/rp1/dma@188000";
+    constexpr auto mclk="/es8389-mclk";
+    const auto controller=t.ph(dma);
+    return clk && controller && t.ph(mclk) && t.ph(pins) &&
+        t.enabled(mclk) && text(t.get(mclk,"compatible"),"fixed-clock") &&
+        cells(t.get(mclk,"clock-frequency"),{24576000u}) &&
+        cells(t.get(codec,"clocks"),{t.ph(mclk)}) && text(t.get(codec,"clock-names"),"mclk") &&
+        cells(t.get(i2s,"reg"),{0xc0u,0x400a0000u,0u,4096u}) &&
+        cells(t.get(i2s,"clocks"),{clk,21u}) && cells(t.get(i2s,"pinctrl-0"),{t.ph(pins)}) &&
+        text(t.get(pins,"function"),"i2s0") && text(t.get(pins,"pins"),"gpio18\0gpio19\0gpio20\0gpio21") &&
+        cells(t.get(i2s,"dmas"),{controller,32u,controller,31u}) && text(t.get(i2s,"dma-names"),"tx\0rx") &&
+        cells(t.get(i2s,"dma-maxburst"),{4u}) &&
+        t.enabled(dma) && text(t.get(dma,"compatible"),"snps,axi-dma-1.01a") &&
+        cells(t.get(dma,"reg"),{0xc0u,0x40188000u,0u,4096u}) &&
+        cells(t.get(dma,"interrupts"),{40u,4u}) && cells(t.get(dma,"dma-channels"),{8u}) &&
+        cells(t.get(dma,"snps,dma-targets"),{64u}) && cells(t.get(dma,"snps,dma-masters"),{1u}) &&
+        t.enabled("/sound") && text(t.get("/sound","compatible"),"pisugar,whisplay-soundcard") &&
         t.enabled(codec) && t.ph(codec) && cells(t.get("/sound","whisplay,es8389-codec"),{t.ph(codec)}) &&
         text(t.get(codec,"compatible"),"pisugar,whisplay") && cells(t.get(codec,"reg"),{0x10u}) &&
         t.enabled(i2s) && t.ph(i2s) && cells(t.get("/sound","i2s-controller"),{t.ph(i2s)}) &&

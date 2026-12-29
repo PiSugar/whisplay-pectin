@@ -4,6 +4,14 @@ Special thanks to **Cam396** for showing how to adapt an Apple kernelcache for R
 
 Thank you to the ravynOS community and the developers of the open-source projects below.
 
+## Whisplay Plus audio
+
+The [PiSugar Whisplay Plus sound driver](https://github.com/PiSugar/whisplay-plus/tree/b321fca74e035d51e106e407beed4845ead6c4f6/sound) documents the ES8389 register settings, clock ratios and power sequencing used for [Pectin playback and capture](drivers/audio/whisplay_audio.cpp). The [board notes](docs/whisplay-plus.md#speaker-output) identify the RP1 hardware and Linux register references.
+
+## PiSugar 3
+
+The [power driver](drivers/power/pisugar3.cpp) uses the register interface documented by [PiSugar 3 firmware](https://github.com/PiSugar/pisugar-3-firmware/tree/fb8e2ed218b2bfea96dd3ea32315d5c9068d206f/ch32l103/global) and the charging flags described by [PiSugar Power Manager](https://github.com/PiSugar/pisugar-power-manager-rs/blob/bd2f437ce978232dc1496c0dd7637b553304c8f9/pisugar-core/src/pisugar3.rs).
+
 ## Graphics and firmware
 
 - **Mesa** provides the VideoCore VII compiler. The project adapts Mesa’s [V3D submission interface](graphics/v3d/mfv3d.h), [NIR options](graphics/v3d/nir_options.h), [command packing](graphics/v3d/mfv3d_cl.h), [render jobs](graphics/v3d/mfv3d_job.c) and [BC6H and BC7 tables](graphics/compiler/bc67.h). The [Mesa 26.3.2 notices](third_party/licenses/mesa.txt) cover these adaptations from V3D, V3DV, Gallium and Mesa’s texture formats and the [compiler patches](third_party/mesa/patches/). See also the [Mesa runtime notices](third_party/licenses/mesa-runtime.txt).

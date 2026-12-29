@@ -67,3 +67,9 @@ xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefin
 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
   -Idrivers/display tests/drivers/rp1_dsi_test.cpp -o "$work/dsi"
 "$work/dsi"
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+  -Idrivers/audio tests/drivers/rp1_pcm_test.cpp -o "$work/pcm"
+"$work/pcm"
+xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+  -Idrivers/power tests/drivers/pisugar3_test.cpp -o "$work/pisugar3"
+"$work/pisugar3"

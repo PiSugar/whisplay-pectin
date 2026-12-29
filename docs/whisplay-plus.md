@@ -7,7 +7,7 @@ and have a USB keyboard and mouse available. At the login window, enter the
 Pi account's short name in **Name**, then press Tab to reach the password
 field. The installer uses name and password sign-in because the avatar picker
 can crash SecurityAgent on this build. LCD desktop output is experimental.
-Audio streams are not operational yet.
+Speaker output is experimental. Stereo microphone capture and simultaneous playback were verified on one Pi 5 running 26B131.
 
 On an Apple silicon Mac, follow the [drive preparation guide](../tools/prepare/README.md).
 For this board use the following command. Preparation erases the selected drive.
@@ -79,7 +79,80 @@ contact limit of 10. This value alone does not justify rewriting the controller.
 The driver decodes up to five contacts. After the release fix, USB and
 touch clicks worked in Setup Assistant. Quartz reported eight downs, eight
 ups and no held left button. The codec returned
-0x8389 from FD/FE. Audio streaming remains untested.
+0x8389 from FD/FE.
+
+## Speaker output
+
+Use the 40-pin connector for I²C1 and I²S0. GPIO18 provides the bit clock,
+GPIO19 the word select and GPIO21 the data to the codec. GPIO20 belongs
+to the same pin group and carries microphone input. The 24.576 MHz codec
+clock is on the board. RP1 derives 3.072 MHz from its 50 MHz reference
+for two 32-bit slots per frame. The engine accepts 24-bit stereo at
+48 kHz and uses the macOS volume and mute controls.
+
+The existing IOAudioFamily driver has a single output engine. A usable
+HDMI audio sink at boot takes priority. With HDMI disconnected, look for
+**Whisplay Plus** in System Settings → Sound → Output. The driver checks
+the firmware wiring and the codec ID before configuring the hardware.
+It uses RP1 AXI DMA channel 0, TX handshake 32, interrupt 40 and MIP0
+vector 12. HDMI uses a separate Broadcom DMA engine. The driver
+limits DAC gain to −18 dB. Start with system volume low.
+
+On the Pi 5 with build 26B131, I²S0 started with all four stereo transmitters
+enabled (mask 0x0f). They share the TX DMA handshake. Configuring only the
+first pair left the other three running. DMA consumed 12,288 frames every
+64.003 ms and a continuous tone sounded like separate beeps. The driver
+now disables all transmitters before enabling SDO0 alone (mask 0x01).
+With the same measured 3.072 MHz bit clock, the average DMA period was
+256.012 ms for both silence and a 2-second tone. These period measurements used a diagnostic build. The DMA error count alone stayed zero in both cases.
+
+On 26B131, a DJI Wireless Mic Rx connected over USB to a separate Mac
+captured the speaker at the login window. AVAudioEngine delivered 288,000
+samples at 48 kHz with continuous timestamps. A 2-second 650 Hz test
+tone occupied 200 consecutive 10 ms windows. The steady section varied
+by 0.64 dB and the strongest nearby spectral peak was about 648 Hz.
+This checks continuity on one board. It does not establish absolute
+frequency accuracy or channel separation. Unexpected restarts occurred
+during testing, including one after correcting the transmitter mask.
+The cause is unknown.
+
+The microphone uses a second IOAudioFamily engine at 48 kHz with two
+24-bit channels. RP1 DMA channel 1 reads SDI0 through RX handshake 31.
+The engines share clocks and have separate sample buffers. Opening input
+starts the receive channel and unmutes the ADC. Closing input mutes the
+ADC and clears the receive buffer after DMA stops. macOS controls access
+through Privacy & Security → Microphone.
+
+To check duplex operation on 26B131, confirm both devices appear in
+`system_profiler SPAudioDataType`. With the board selected for both,
+capture five seconds in memory and play a quiet 650 Hz tone for two
+seconds starting one second into the test. Compare both channels with
+the quiet intervals, check sample timestamps and verify the two DMA
+error counters and `WhisplayDMAEnable` are zero after the engines stop.
+
+On the reference Pi 5, macOS selected Whisplay Plus Microphone as the
+default input and Whisplay Plus as the default output. AVAudioEngine
+captured 240,000 stereo frames in five seconds without timestamp gaps.
+The 650 Hz component was approximately −38 and −39 dBFS on the two
+channels during playback, below −83 dBFS in the quiet intervals.
+Both DMA rings wrapped 21 times with zero errors and stopped after use.
+This test verifies duplex operation, not physical channel separation.
+
+The [audio driver](../drivers/audio/whisplay_audio.cpp) and
+[DMA layout](../drivers/audio/rp1_pcm.hpp) use the following references.
+
+- [RP1 peripherals](https://datasheets.raspberrypi.com/rp1/rp1-peripherals.pdf),
+  sections on GPIO functions, memory map and I²S.
+- [PiSugar ES8389](https://github.com/PiSugar/whisplay-plus/blob/b321fca74e035d51e106e407beed4845ead6c4f6/sound/es8389.c)
+  and [board wiring](https://github.com/PiSugar/whisplay-plus/blob/b321fca74e035d51e106e407beed4845ead6c4f6/sound/whisplay-core.c)
+  for the 512fs divider, slave format, DAC gain and bias requirements.
+- Raspberry Pi Linux rpi-6.12.y [clock controller](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/clk/clk-rp1.c)
+  (`52e48eca35f0127e689798a0e24143f455bcc068ea285015b0c0775424a0a96e`),
+  [DesignWare I²S](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/sound/soc/dwc/dwc-i2s.c)
+  (`a4e612580fbb6c4414b98c6daf5dffc937baa61d7de6a4542b2e4f7ce60ca9c6`)
+  and [AXI DMA](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/dma/dw-axi-dmac/dw-axi-dmac-platform.c)
+  (`fe83870a64537c64ce2c89a5770e7b73e77deb2fe60570a88033be079a50fe80`)
+  for PLL feedback, FIFO settings, CFG2 and descriptor ownership.
 
 ## Desktop output
 
@@ -166,10 +239,7 @@ cover later frames.
   40-pin I²C1 interface. The driver checks the product ID before publishing an
   IOHIDEventService. Native digitizer reports retain contact IDs and panel
   coordinates. No pointer emulation or input injection utility is installed.
-- The ES8389 configuration reserves GPIO18–21 for RP1 I²S. Playback and recording
-  still require codec programming, RP1 clocks, bidirectional DMA and Core Audio
-  integration. HDMI uses a different transport. This profile targets the ES8389
-  version only.
+- The [audio profile](#speaker-output) targets ES8389 boards. Input gain is fixed.
 
 ## Interface references
 

@@ -74,6 +74,21 @@ int main(int argc, char **argv) {
         assert(!header::discover(tree,false).touchHz);
         degrees=90;
         assert(!c.conflict && (c.reserved & whisplay::audioPins)==whisplay::audioPins);
+        static_assert(header::source(header::kAudioVector)==40);
+        auto rejectAudio=[&](const char *path,const char *key,unsigned offset) {
+            auto value=tree.get(path,key);
+            assert(value.size>offset);
+            auto &byte=data[value.bytes-data.data()+offset];
+            byte^=1;
+            auto changed=header::discover(tree,false);
+            assert(!changed.whisplayAudio && changed.panelReady && changed.touchHz);
+            byte^=1;
+        };
+        rejectAudio("/es8389-mclk","clock-frequency",3);
+        rejectAudio(whisplay::i2s,"dmas",7);
+        rejectAudio(whisplay::i2s,"dmas",15);
+        rejectAudio(whisplay::i2s,"pinctrl-0",3);
+        rejectAudio("/axi/pcie@1000120000/rp1/dma@188000","interrupts",3);
         constexpr auto panelPins=(1u<<4)|(1u<<22)|whisplay::touchPins;
         assert((c.reserved & panelPins)==panelPins);
         c.reserve(1u<<13);
