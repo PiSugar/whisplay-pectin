@@ -204,12 +204,39 @@ static bool bluetool() {
     return own.size() == 22 && !chip.resets && p.read() == mapped_reply;
 }
 
+static bool bluetooth_wake() {
+    uint32_t bank[1024]{};
+    constexpr unsigned uart = 308;
+    bank[PendingSet + uart / 32] = 1u << (uart % 32);
+    const auto wakes = [&] { return wake_line(bank, power::sources) == uart; };
+    Port p;
+    p.open("BlueTool");
+    if (wakes()) return false;
+    p.close();
+    p.open();
+    p.work();
+    if (!wakes()) return false;
+    const auto packet = acl(16);
+    chip.send(packet);
+    time_passes();
+    bt_uarta_irq(nullptr, &p.s, nullptr, 0);
+    p.work();
+    if (p.read() != packet || !wakes()) return false;
+    if (bt_execute_event(&p.s, kPdEActive, 0) || wakes()) return false;
+    if (bt_execute_event(&p.s, kPdEActive, 1) || !wakes()) return false;
+    if (bt_release_port(&p.s) || wakes()) return false;
+    Port polled(false);
+    polled.open();
+    return !wakes();
+}
+
 int main() {
     unsigned failed = 0;
     const auto check = [&](const char *name, bool ok) {
         std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
         failed += !ok;
     };
+    check("UARTA sleep wake and first packet delivery", bluetooth_wake());
     const unsigned irq = reopen(true), polled = reopen(false);
     check("reopen in the middle of a packet", !irq && !polled);
     check("close with a command half sent", half_sent());

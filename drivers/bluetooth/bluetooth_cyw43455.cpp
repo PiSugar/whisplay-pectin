@@ -11,6 +11,7 @@
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 #include "vmm_identity.hpp"
+#include "wake_source.hpp"
 
 namespace pectin::bt {
 
@@ -728,6 +729,13 @@ const OSMetaClass *bt_get_metaclass(void *) { return g_bt_meta.as_meta(); }
 void bt_free(void *) {}
 OSObject *bt_meta_alloc(const OSMetaClass *) { return reinterpret_cast<OSObject *>(g_bt); }
 
+// UARTA carries all HCI traffic. Only arm it while the client can receive
+// packets. Leave the waking packet in the FIFO for the normal H4 path.
+void update_wake_locked(BtUartService *s) noexcept {
+    if (s->irq_enabled && !power::ends_sleep(kUartaIntId, s->acquired && s->active && !s->is_bluetool))
+        klog("[Pectin] Failed to update Bluetooth UARTA wake source\n");
+}
+
 IOReturn bt_acquire_port(void *self, bool sleep) {
     auto *s = static_cast<BtUartService *>(self);
     kpi_IOLockLock(s->lock);
@@ -754,6 +762,7 @@ IOReturn bt_acquire_port(void *self, bool sleep) {
     if (now_usec() - s->last_rx_us > 100000ULL) s->receiver = {};
     rx_discard_locked(s);
     s->port_state |= kPdSAcquired;
+    update_wake_locked(s);
     kpi_IOLockWakeup(s->lock, &s->state_chan, false);
     bt_wake_worker_locked(s);
     kpi_IOLockUnlock(s->lock);
@@ -772,6 +781,7 @@ IOReturn bt_release_port(void *self) {
     }
     s->active = false;
     s->acquired = false;
+    update_wake_locked(s);
     s->is_bluetool = false;
     s->port_state &= ~(kPdSAcquired | kPdSActive);
     rx_discard_locked(s);
@@ -874,6 +884,7 @@ IOReturn bt_execute_event(void *self, uint32_t event, uint32_t data) {
             kpi_IOLockWakeup(s->lock, &s->rx_chan, false);
             kpi_IOLockWakeup(s->lock, &s->tx_chan, false);
         }
+        update_wake_locked(s);
         break;
 
     case kPdETxqFlush:
